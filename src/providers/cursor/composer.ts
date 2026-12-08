@@ -1,4 +1,4 @@
-import { cursorStateDb } from './billing'
+import { cursorStateDb } from './auth'
 import { runSqlite } from './sqlite'
 import { dayKey, monthKey, weekKey } from '../../tz'
 import type { ModelDetail, TableData, TableRow } from '../../types'

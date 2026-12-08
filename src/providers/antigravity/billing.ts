@@ -1,71 +1,45 @@
-import { access, readdir } from 'node:fs/promises'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
-import { envDir } from '../../config'
 import type { Account, BillingResult } from '../types'
-import {
-  cloudCodeBucketsToMetrics,
-  cloudCodeSqliteError,
-  fetchCloudCodeQuota,
-  readAntigravityOAuthToken,
-} from '../cloud-code'
+import { readAgyQuota, type AgyQuotaOptions } from './cli'
+import { fetchIdeQuota, ideSqliteError, readIdeOAuthToken } from './ide'
+import { antigravityCliDir, antigravityConversationDirs, antigravityStateDb, exists } from './paths'
 
-async function exists(path: string): Promise<boolean> {
-  try { await access(path); return true } catch { return false }
-}
+export { antigravityStateDb } from './paths'
 
-async function firstExisting(paths: string[]): Promise<string> {
-  for (const path of paths) {
-    if (await exists(path)) return path
-  }
-  return paths[0]
-}
-
-export async function antigravityStateDb(homeDir?: string): Promise<string> {
-  const base = homeDir ?? homedir()
-  const tail = ['User', 'globalStorage', 'state.vscdb']
-  if (process.platform === 'darwin') {
-    const support = join(base, 'Library', 'Application Support')
-    const exact = [
-      join(support, 'Antigravity IDE', ...tail),
-      join(support, 'Antigravity', ...tail),
-    ]
-    try {
-      const entries = await readdir(support, { withFileTypes: true })
-      const matches = entries
-        .filter(e => e.isDirectory() && e.name.includes('Antigravity'))
-        .map(e => join(support, e.name, ...tail))
-      return firstExisting([...exact, ...matches])
-    } catch {
-      return firstExisting(exact)
-    }
-  }
-  if (process.platform === 'win32') {
-    const roaming = homeDir ? join(homeDir, 'AppData', 'Roaming') : (envDir('APPDATA') ?? join(base, 'AppData', 'Roaming'))
-    return firstExisting([
-      join(roaming, 'Antigravity IDE', ...tail),
-      join(roaming, 'Antigravity', ...tail),
-    ])
-  }
-  const cfg = homeDir ? join(homeDir, '.config') : (envDir('XDG_CONFIG_HOME') ?? join(base, '.config'))
-  return firstExisting([
-    join(cfg, 'Antigravity IDE', ...tail),
-    join(cfg, 'Antigravity', ...tail),
-  ])
-}
-
+/**
+ * Account data Tokmon can read in this home: the IDE's state database, the
+ * agy CLI's home, or saved conversations.
+ */
 export async function detectAntigravity(homeDir?: string): Promise<boolean> {
-  return exists(await antigravityStateDb(homeDir))
+  if (await exists(await antigravityStateDb(homeDir))) return true
+  if (await exists(antigravityCliDir(homeDir))) return true
+  return (await antigravityConversationDirs(homeDir)).length > 0
 }
 
-export async function antigravityBilling(account: Account): Promise<BillingResult> {
+async function ideBilling(account: Account): Promise<BillingResult | null> {
+  const db = await antigravityStateDb(account.homeDir)
+  if (!(await exists(db))) return null
+  const { token, status } = await readIdeOAuthToken(db)
+  if (!token) return { plan: null, metrics: [], error: ideSqliteError(status) }
+  const quota = await fetchIdeQuota(token)
+  return quota.ok
+    ? { plan: quota.plan, metrics: quota.metrics, error: null }
+    : { plan: quota.plan, metrics: [], error: quota.error }
+}
+
+/**
+ * 1. The official `agy usage --json` (agy 1.5.22+), run as the user's own CLI.
+ * 2. For IDE-only installs, or when agy is too old / signed out, the IDE's own
+ *    token against the read-only quota endpoints the IDE uses.
+ */
+export async function antigravityBilling(account: Account, options: AgyQuotaOptions = {}): Promise<BillingResult> {
   try {
-    const db = await antigravityStateDb(account.homeDir)
-    const { token, status } = await readAntigravityOAuthToken(db)
-    if (!token) return { plan: null, metrics: [], error: cloudCodeSqliteError(status) }
-    const quota = await fetchCloudCodeQuota(token, 'Token expired — open Antigravity')
-    if (!quota.ok) return { plan: quota.plan, metrics: [], error: quota.error }
-    return { plan: quota.plan, metrics: cloudCodeBucketsToMetrics(quota.buckets, { fullGeminiLabels: true }), error: null }
+    const cli = await readAgyQuota(account.homeDir, options)
+    if (cli.kind === 'ok') return { plan: null, metrics: cli.metrics, error: null }
+    const ide = await ideBilling(account).catch((): BillingResult => ({ plan: null, metrics: [], error: 'Antigravity billing unavailable' }))
+    if (ide && ide.metrics.length > 0) return ide
+    // Prefer the CLI's message: it names the action (sign in, update) for the tool the user runs.
+    if (cli.kind === 'error') return { plan: ide?.plan ?? null, metrics: [], error: cli.error }
+    return ide ?? { plan: null, metrics: [], error: 'Install the agy CLI or open Antigravity' }
   } catch {
     return { plan: null, metrics: [], error: 'Antigravity billing unavailable' }
   }

@@ -1,13 +1,15 @@
 import { PROVIDER_META } from '../../config-schema'
 import type { Provider } from '../types'
+import { opencodeGoBilling } from './go-quota'
 import { detectOpencode, opencodeDashboard, opencodeTable } from './usage'
 
 export const opencodeProvider: Provider = {
   id: 'opencode',
   ...PROVIDER_META.opencode,
   hasUsage: true,
-  hasBilling: false,
+  hasBilling: true,
   detect: (homeDir) => detectOpencode(homeDir),
   fetchSummary: (account, tz) => opencodeDashboard(tz, account.homeDir),
   fetchTable: (account, tz) => opencodeTable(tz, account.homeDir),
+  fetchBilling: (account) => opencodeGoBilling(account),
 }

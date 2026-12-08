@@ -85,7 +85,11 @@ export function installSignals(id: ProviderId): boolean {
       // `gh` on PATH only means "GitHub user" — require Copilot-specific state
       // (IDE plugin config dir, standalone Copilot CLI dir, or gh-copilot extension).
       const appData = process.env.APPDATA
+      const copilotHomeEnv = process.env.COPILOT_HOME?.trim()
+      const xdgConfig = process.env.XDG_CONFIG_HOME?.trim()
       return [
+        copilotHomeEnv && isAbsolute(copilotHomeEnv) ? copilotHomeEnv : null,
+        xdgConfig && isAbsolute(xdgConfig) ? join(xdgConfig, 'github-copilot') : null,
         join(home, '.config', 'github-copilot'),
         join(home, '.copilot'),
         lad && join(lad, 'github-copilot'),
@@ -94,9 +98,12 @@ export function installSignals(id: ProviderId): boolean {
       ].some(p => !!p && existsSync(p))
     }
     case 'antigravity':
-      return onPath(['antigravity']) || anyExists([
+      return onPath(['agy', 'antigravity']) || anyExists([
         '/Applications/Antigravity.app', join(home, 'Applications', 'Antigravity.app'),
         lad && join(lad, 'Programs', 'Antigravity', 'Antigravity.exe'),
+        join(home, '.local', 'bin', 'agy'),
+        lad && join(lad, 'agy', 'bin', 'agy.exe'),
+        join(home, '.gemini', 'antigravity-cli'),
       ])
     case 'gemini':
       return onPath(['gemini'])

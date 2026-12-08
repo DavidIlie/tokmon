@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { access, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, isAbsolute } from 'node:path'
 import { homedir } from 'node:os'
 import { readJson } from '../../http'
 import { expandHome } from '../../config'
@@ -9,7 +10,7 @@ import { finite, numberValue, percentMetric } from '../_shared/metric'
 import { epochMilliseconds, msToIso } from '../_shared/time'
 import { readMacKeychainFileRaw, readMacKeychainRaw } from '../_shared/keychain'
 import { readClaudeIdentity } from './identity'
-import { claudeConfigDirs } from './usage'
+import { claudeConfigDirEnv, claudeConfigDirs } from './usage'
 import { fetchQuotaSource } from '../_shared/quota-source'
 
 interface UsageWindow {
@@ -70,8 +71,41 @@ function parseAuth(raw: string): ClaudeAuth | null {
   }
 }
 
+/**
+ * Where Claude Code writes `.credentials.json`, most authoritative first. For the
+ * default account that is CLAUDE_SECURESTORAGE_CONFIG_DIR (empty means
+ * ~/.claude), else CLAUDE_CONFIG_DIR, else ~/.claude; the remaining config dirs
+ * follow for older layouts.
+ */
+export function claudeCredentialDirs(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  if (homeDir) return claudeConfigDirs(homeDir)
+  const dirs: string[] = []
+  const secure = env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+  if (secure !== undefined) {
+    if (!secure.trim()) dirs.push(join(homedir(), '.claude'))
+    else if (isAbsolute(secure.trim())) dirs.push(secure.trim())
+  }
+  dirs.push(...claudeConfigDirEnv(env), ...claudeConfigDirs())
+  return [...new Set(dirs)]
+}
+
+/**
+ * Claude Code's macOS keychain item. A profile selected through
+ * CLAUDE_CONFIG_DIR (or a non-empty CLAUDE_SECURESTORAGE_CONFIG_DIR) gets its own
+ * item, suffixed with the first 8 hex chars of the directory's SHA-256.
+ */
+export function claudeKeychainServices(env: NodeJS.ProcessEnv = process.env): string[] {
+  const base = 'Claude Code-credentials'
+  const secure = env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+  const configDir = env.CLAUDE_CONFIG_DIR
+  const scoped = secure !== undefined ? secure : configDir
+  if (!scoped) return [base]
+  const digest = createHash('sha256').update(scoped.normalize('NFC')).digest('hex').slice(0, 8)
+  return [`${base}-${digest}`, base]
+}
+
 async function readCredentialsFile(homeDir?: string): Promise<ClaudeAuth | null> {
-  for (const dir of claudeConfigDirs(homeDir)) {
+  for (const dir of claudeCredentialDirs(homeDir)) {
     try {
       const auth = parseAuth(await readFile(join(dir, '.credentials.json'), 'utf-8'))
       if (auth) return auth
@@ -81,8 +115,12 @@ async function readCredentialsFile(homeDir?: string): Promise<ClaudeAuth | null>
 }
 
 async function readMacKeychain(): Promise<ClaudeAuth | null> {
-  const raw = await readMacKeychainRaw('Claude Code-credentials')
-  return raw ? parseAuth(raw) : null
+  for (const service of claudeKeychainServices()) {
+    const raw = await readMacKeychainRaw(service)
+    const auth = raw ? parseAuth(raw) : null
+    if (auth) return auth
+  }
+  return null
 }
 
 // Alternate accounts are typically launched with HOME=<altHome> and an isolated
@@ -225,13 +263,15 @@ function boolValue(value: unknown): boolean {
   return false
 }
 
+// A window nobody has used yet can come back with a zero/epoch reset; that is
+// "no reset scheduled", not 1970.
 export function resetFrom(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) {
+  if (typeof value === 'string' && value.trim() && !/^[-+]?\d+(?:\.\d+)?$/.test(value.trim())) {
     const timestamp = Date.parse(value)
-    return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null
+    return Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toISOString() : null
   }
   const n = numberValue(value)
-  if (n === undefined) return null
+  if (n === undefined || n <= 0) return null
   return msToIso(epochMilliseconds(n))
 }
 
@@ -257,10 +297,31 @@ function titleCaseWords(value: string): string {
     .join(' ')
 }
 
+function slug(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+}
+
+// A "scope" naming every model is the plain weekly window, not a model carve-out.
+function isAllModelsScope(id: string | null, name: string | null): boolean {
+  const ids = [id, name].filter((v): v is string => !!v).map(slug)
+  return ids.some(v => v === 'all-models' || v.endsWith('-all-models'))
+}
+
+function scopedModel(entry: Record<string, unknown>): { id: string | null; name: string | null } | null {
+  const model = recordValue(recordValue(entry.scope)?.model)
+  if (!model) return null
+  const id = nonEmptyString(model.id)
+  const name = nonEmptyString(model.display_name)
+  if (!id && !name) return null
+  return isAllModelsScope(id, name) ? null : { id, name }
+}
+
+function scopedSurface(entry: Record<string, unknown>): string | null {
+  return nonEmptyString(recordValue(recordValue(entry.scope)?.surface)?.display_name)
+}
+
 function limitLabel(entry: Record<string, unknown>): string | null {
-  const scope = recordValue(entry.scope)
-  const model = recordValue(scope?.model)
-  const displayName = nonEmptyString(model?.display_name)
+  const displayName = scopedModel(entry)?.name ?? scopedSurface(entry)
   if (displayName) return displayName
 
   const kind = nonEmptyString(entry.kind)
@@ -286,19 +347,21 @@ export function limitMetric(entry: unknown, primary?: boolean): Metric | null {
   if (used === undefined) return null
   const label = limitLabel(o)
   if (!label) return null
-  const scope = recordValue(o.scope)
-  const model = recordValue(scope?.model)
-  const modelId = nonEmptyString(model?.id)
+  const model = scopedModel(o)
+  const modelId = model?.id ?? null
+  const surface = model ? null : scopedSurface(o)
   const kind = nonEmptyString(o.kind)?.toLowerCase() ?? ''
-  const scopedModel = kind === 'weekly_scoped' || kind.startsWith('weekly_model')
+  const modelScoped = !!model && (kind === 'weekly_scoped' || kind.startsWith('weekly_model') || !!modelId)
   const role: Metric['role'] = kind === 'session' || nonEmptyString(o.group)?.toLowerCase() === 'session'
     ? 'session'
-    : kind === 'weekly_all' ? 'weekly' : modelId || scopedModel ? 'model' : 'other'
+    : kind === 'weekly_all' ? 'weekly' : modelScoped ? 'model' : 'other'
   return {
     ...percentMetric(label, used, resetFrom(o.resets_at), primary),
-    key: modelId ? `model:${modelId}` : kind || label.toLowerCase(),
+    key: modelId ? `model:${modelId}` : modelScoped
+      ? `model:${slug(label)}`
+      : surface ? `${kind || 'limit'}:${slug(surface)}` : kind || label.toLowerCase(),
     role,
-    modelId: modelId ?? (scopedModel ? label.toLowerCase().replace(/\s+/g, '-') : null),
+    modelId: modelId ?? (modelScoped ? slug(label) : null),
     active: boolValue(o.is_active),
   }
 }
@@ -307,11 +370,16 @@ function limitMetrics(limits: unknown): Metric[] {
   if (!Array.isArray(limits)) return []
   const metrics: Metric[] = []
   let sawSession = false
+  const seen = new Set<string>()
   for (const entry of limits) {
     const primary = limitIsSession(entry) && !sawSession
     const metric = limitMetric(entry, primary ? true : undefined)
     if (limitIsSession(entry)) sawSession = true
-    if (metric) metrics.push(metric)
+    if (!metric) continue
+    const key = metric.key ?? metric.label
+    if (seen.has(key)) continue
+    seen.add(key)
+    metrics.push(metric)
   }
   return metrics
 }
@@ -326,7 +394,7 @@ function usageLabelFromKey(key: string): string {
 function topLevelUsageMetrics(data: OAuthResponse): Metric[] {
   const metrics: Metric[] = []
   for (const [key, value] of Object.entries(data)) {
-    if (key === 'extra_usage' || key === 'spend') continue
+    if (key === 'extra_usage' || key === 'spend' || key === 'cedar_ember' || key === 'limits') continue
     const window = recordValue(value)
     if (!window || numberValue(window.utilization) === undefined) continue
     const metric = usageMetric(usageLabelFromKey(key), window, key === 'five_hour' ? true : undefined)
@@ -344,6 +412,103 @@ function decimalScale(value: unknown): number {
   const n = numberValue(value)
   const places = n !== undefined && Number.isInteger(n) ? Math.min(4, Math.max(0, n)) : 2
   return 10 ** places
+}
+
+interface Money { amount: number; currency: string; exponent: number }
+
+function moneyValue(value: unknown): Money | null {
+  const o = recordValue(value)
+  const amount = numberValue(o?.amount_minor)
+  const exponent = numberValue(o?.exponent)
+  const currency = nonEmptyString(o?.currency)
+  if (amount === undefined || amount < 0 || exponent === undefined || !Number.isInteger(exponent) || exponent < 0 || exponent > 4 || !currency) return null
+  return { amount, currency: currency.toUpperCase(), exponent }
+}
+
+/**
+ * The plan's monthly spend: the exact `spend` budget (Enterprise seats and
+ * newer plans) when used and limit agree on currency and scale, else the older
+ * `extra_usage` block. Both are minor units.
+ */
+export function spendMetric(data: Record<string, unknown>): Metric | null {
+  const spend = recordValue(data.spend)
+  if (spend && boolValue(spend.enabled)) {
+    const used = moneyValue(spend.used)
+    const limit = moneyValue(spend.limit)
+    if (used && (!limit || (limit.currency === used.currency && limit.exponent === used.exponent))) {
+      const scale = 10 ** used.exponent
+      if (used.amount > 0 || (limit && limit.amount > 0)) {
+        return {
+          key: 'extra_usage', role: 'unbounded', label: 'Spend', used: used.amount / scale,
+          limit: limit && limit.amount > 0 ? limit.amount / scale : null,
+          format: { kind: 'dollars', currency: used.currency },
+        }
+      }
+    }
+  }
+  const extra = recordValue(data.extra_usage)
+  if (!extra || !boolValue(extra.is_enabled)) return null
+  const usedCredits = numberValue(extra.used_credits)
+  const monthlyLimit = numberValue(extra.monthly_limit)
+  if (usedCredits === undefined || !(usedCredits > 0 || (monthlyLimit !== undefined && monthlyLimit > 0))) return null
+  const scale = decimalScale(extra.decimal_places)
+  return {
+    key: 'extra_usage', role: 'unbounded', label: 'Extra', used: finite(usedCredits) / scale,
+    limit: monthlyLimit !== undefined && monthlyLimit > 0 ? monthlyLimit / scale : null,
+    format: { kind: 'dollars', currency: nonEmptyString(extra.currency) ?? 'USD' },
+  }
+}
+
+// Observed grants hold a reset or two; a larger inventory is treated as malformed.
+const MAX_RESET_CREDITS = 50
+
+/**
+ * Free limit resets ("Reset for free" in Claude's usage settings) from the
+ * `cedar_ember` block. Only the count is kept: grant ids are redemption
+ * handles and never leave this function. Tokmon never redeems them.
+ */
+export function resetCreditCount(block: unknown, nowMs = Date.now()): number | null {
+  const o = recordValue(block)
+  if (!o || o.eligible !== true || !Array.isArray(o.grants)) return null
+  let count = 0
+  for (const raw of o.grants.slice(0, 200)) {
+    const grant = recordValue(raw)
+    const left = numberValue(grant?.resets_left)
+    if (!grant || left === undefined || !Number.isInteger(left) || left <= 0) continue
+    if (grant.paused !== false) continue
+    const startsAt = typeof grant.starts_at === 'string' ? Date.parse(grant.starts_at) : NaN
+    if (Number.isFinite(startsAt) && startsAt > nowMs) continue
+    const endsAt = typeof grant.ends_at === 'string' ? Date.parse(grant.ends_at) : NaN
+    if (Number.isFinite(endsAt) && endsAt <= nowMs) continue
+    count += left
+    if (count > MAX_RESET_CREDITS) return null
+  }
+  return count
+}
+
+const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
+
+function usageRequest(token: string, url: string): Promise<Response> {
+  return fetch(url, {
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'anthropic-beta': 'oauth-2025-04-20',
+      'Accept': 'application/json',
+      'User-Agent': 'tokmon',
+    },
+    signal: AbortSignal.timeout(10000),
+  })
+}
+
+// `cedar_ember=1` adds the reset-credit inventory, the same read Claude Code's
+// /usage makes. An account the server will not answer that for gets one retry
+// without it; a token missing the profile scope fails either way.
+async function fetchUsage(token: string): Promise<Response> {
+  const res = await usageRequest(token, `${USAGE_URL}?cedar_ember=1`)
+  if (res.status !== 400 && res.status !== 403) return res
+  const body = await res.text().catch(() => '')
+  if (res.status === 403 && body.includes('user:profile')) return new Response(body, { status: 403 })
+  return usageRequest(token, USAGE_URL)
 }
 
 export async function claudeBilling(account: Account): Promise<BillingResult> {
@@ -366,26 +531,19 @@ export async function claudeBilling(account: Account): Promise<BillingResult> {
   const plan = identity.plan ?? planLabel(auth)
 
   try {
-    const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
-      headers: {
-        'Authorization': `Bearer ${auth.token}`,
-        'anthropic-beta': 'oauth-2025-04-20',
-        'User-Agent': 'tokmon',
-      },
-      signal: AbortSignal.timeout(10000),
-    })
-
+    const res = await fetchUsage(auth.token)
     return claudeUsageResponse(res, plan, identity, 'Token expired — run claude to refresh')
   } catch {
     return { plan, metrics: [], error: 'Network error', ...identityFields(identity) }
   }
 }
 
-async function claudeUsageResponse(
+export async function claudeUsageResponse(
   res: Response,
   plan: string | null,
   identity: ReturnType<typeof readClaudeIdentity>,
   unauthorizedError: string,
+  nowMs = Date.now(),
 ): Promise<BillingResult> {
   if (res.status === 429) {
     const retryAfter = numberValue(res.headers.get('retry-after'))
@@ -393,23 +551,25 @@ async function claudeUsageResponse(
     return { plan, metrics: [], error: `Rate limited${retryText}`, ...identityFields(identity) }
   }
   if (res.status === 401) return { plan, metrics: [], error: unauthorizedError, ...identityFields(identity) }
+  if (res.status === 403) {
+    const body = await res.text().catch(() => '')
+    // Long-lived `claude setup-token` tokens carry only user:inference.
+    const error = body.includes('user:profile')
+      ? 'Token lacks the user:profile scope — run claude and log in (setup tokens cannot read usage)'
+      : 'API 403'
+    return { plan, metrics: [], error, ...identityFields(identity) }
+  }
   if (!res.ok) return { plan, metrics: [], error: `API ${res.status}`, ...identityFields(identity) }
 
   const data = await readJson<OAuthResponse>(res)
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { plan, metrics: [], error: 'Unexpected API response', ...identityFields(identity) }
   const metrics: Metric[] = limitMetrics(data.limits)
   if (metrics.length === 0) metrics.push(...topLevelUsageMetrics(data))
-  if (boolValue(data.extra_usage?.is_enabled)) {
-    const usedCredits = numberValue(data.extra_usage?.used_credits)
-    const monthlyLimit = numberValue(data.extra_usage?.monthly_limit)
-    if (usedCredits !== undefined && (usedCredits > 0 || (monthlyLimit !== undefined && monthlyLimit > 0))) {
-      const scale = decimalScale(data.extra_usage?.decimal_places)
-      metrics.push({
-        key: 'extra_usage', role: 'unbounded', label: 'Extra', used: finite(usedCredits) / scale,
-        limit: monthlyLimit !== undefined && monthlyLimit > 0 ? monthlyLimit / scale : null,
-        format: { kind: 'dollars', currency: data.extra_usage?.currency ?? 'USD' },
-      })
-    }
+  const spend = spendMetric(data)
+  if (spend) metrics.push(spend)
+  const resets = resetCreditCount(data.cedar_ember, nowMs)
+  if (resets !== null && resets > 0) {
+    metrics.push({ key: 'reset_credits', role: 'unbounded', label: 'Resets', used: resets, limit: null, format: { kind: 'count', suffix: 'available' } })
   }
   return { plan, metrics, error: null, ...identityFields(identity) }
 }

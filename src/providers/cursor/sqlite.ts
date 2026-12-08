@@ -1,6 +1,7 @@
 import { execFile as execFileCb } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFile = promisify(execFileCb)
@@ -26,28 +27,46 @@ function classify(msg: string): SqliteStatus {
   return 'error'
 }
 
+function runNative(DB: any, target: string | URL, sql: string, params: (string | number)[]): SqliteResult {
+  let handle: any
+  try {
+    try {
+      handle = new DB(target, { readOnly: true, timeout: 1500 })
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e
+      handle = new DB(target, { readOnly: true })
+    }
+    const rows = handle.prepare(sql).all(...params) as Record<string, unknown>[]
+    return { status: 'ok', rows }
+  } catch (e) {
+    return { status: classify(String((e as Error)?.message ?? e)), rows: [] }
+  } finally {
+    try { handle?.close() } catch {}
+  }
+}
+
+function existsSyncSafe(path: string): boolean {
+  try { accessSync(path, constants.F_OK); return true } catch { return false }
+}
+
 export async function runSqlite(db: string, sql: string, params: (string | number)[] = []): Promise<SqliteResult> {
   const DB = await getNativeDb()
   if (DB) {
-    let handle: any
-    let nativeErr: unknown
-    try {
+    const first = runNative(DB, db, sql, params)
+    // An idle WAL database keeps WAL mode in its header after both sidecars are
+    // gone, and a read-only open then cannot recreate -shm. Immutable mode reads
+    // the main file without creating sidecars; it is only safe while no WAL
+    // exists, since it would otherwise ignore uncheckpointed state (CodexBar).
+    if (first.status === 'missing' && existsSyncSafe(db) && !existsSyncSafe(`${db}-wal`) && !existsSyncSafe(`${db}-shm`)) {
       try {
-        handle = new DB(db, { readOnly: true, timeout: 1500 })
-      } catch (e) {
-        if (!(e instanceof TypeError)) throw e
-        handle = new DB(db, { readOnly: true })
+        const uri = pathToFileURL(db)
+        uri.searchParams.set('immutable', '1')
+        const retry = runNative(DB, uri, sql, params)
+        if (retry.status === 'ok') return retry
+      } catch {
       }
-      const rows = handle.prepare(sql).all(...params) as Record<string, unknown>[]
-      return { status: 'ok', rows }
-    } catch (e) {
-      nativeErr = e
-    } finally {
-      try { handle?.close() } catch {}
     }
-    if (nativeErr) {
-      return { status: classify(String((nativeErr as Error)?.message ?? nativeErr)), rows: [] }
-    }
+    return first
   }
   return runSqliteCli(db, sql, params)
 }

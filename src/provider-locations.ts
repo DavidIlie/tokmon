@@ -4,9 +4,11 @@ import { claudeConfigDirs } from './providers/claude/usage'
 import { codexHomes } from './providers/codex/usage'
 import { cursorStateDb } from './providers/cursor/billing'
 import { copilotStateDirs, ghHostsPath } from './providers/copilot/billing'
+import { copilotSessionStateDir } from './providers/copilot/usage'
 import { piSessionsDir } from './providers/pi/usage'
 import { opencodeDbPaths } from './providers/opencode/usage'
 import { antigravityStateDb } from './providers/antigravity/billing'
+import { antigravityCliDir, antigravityDataRoots } from './providers/antigravity/paths'
 import { geminiCredsPath, geminiDir } from './providers/gemini/billing'
 import { geminiTmpDir } from './providers/gemini/usage'
 import { grokAuthPaths, grokHomes } from './providers/grok/identity'
@@ -61,6 +63,7 @@ export async function providerLocations(providerId: ProviderId, homeDir?: string
     }
     case 'copilot':
       candidates = [
+        ['usage', copilotSessionStateDir(homeDir)],
         ['auth', ghHostsPath(homeDir)],
         ...copilotStateDirs(homeDir).map(path => ['state', path] as [ProviderLocationKind, string]),
       ]
@@ -72,7 +75,11 @@ export async function providerLocations(providerId: ProviderId, homeDir?: string
       candidates = opencodeDbPaths(homeDir).map(path => ['usage', path])
       break
     case 'antigravity':
-      candidates = [['state', await antigravityStateDb(homeDir)]]
+      candidates = [
+        ['state', await antigravityStateDb(homeDir)],
+        ['config', antigravityCliDir(homeDir)],
+        ...antigravityDataRoots(homeDir).map(path => ['usage', path] as [ProviderLocationKind, string]),
+      ]
       break
     case 'gemini':
       candidates = [

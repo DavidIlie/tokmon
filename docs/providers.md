@@ -7,23 +7,43 @@ offer both; others expose only one side.
 
 | Provider | Source | Notes |
 | --- | --- | --- |
-| Claude | `~/.claude/projects/**/*.jsonl` | Token/cost history plus session, weekly, and model limits |
-| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | Token/cost history, plan, limits, and credits |
-| Cursor | Cursor API events and local composer data | Token/cost history, spend, and caps |
-| opencode | `~/.local/share/opencode/opencode.db` | Reads legacy `message` and current `session_message` tables, deduplicates migrated message IDs, and uses recorded costs |
-| pi | `~/.pi/agent/sessions/**/*.jsonl` | Uses recorded costs; supports `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` |
-| Gemini | `~/.gemini/tmp/**/chats/session-*.json{,l}` | Token history with dated promotional prices and published long-context tiers |
-| Grok | `~/.grok/logs/unified.jsonl` plus session metadata | Joins turns to models and reads SuperGrok billing when available |
+| Claude | `~/.claude/projects/**/*.jsonl`, `~/.config/claude/projects`, `$CLAUDE_CONFIG_DIR/projects`, and Claude Desktop's local Claude Code sessions on macOS | Token/cost history. Fast mode, US-only inference, 1-hour cache writes, advisor calls and embedded subagent turns are priced separately; copies of one response count once |
+| Codex | `$CODEX_HOME` or `~/.codex`: `sessions/**/rollout-*.jsonl` and `archived_sessions/` | Bills each `token_usage_record` once by response ID and falls back to `token_count` snapshots for older CLIs. Skips history copied into forks. Prices cache writes, Fast and Ultrafast tiers and the >272K long-context tier |
+| Cursor | Cursor `DashboardService` usage events (personal and team scopes) plus local composer data | Token/cost history at list price (`tokenUsage.totalCents`); local composer spend fills days outside the 90-day API window |
+| Copilot | `~/.copilot/session-state/*/events.jsonl` (Copilot CLI) | Per-call receipts plus resumed-session shutdown totals; cost is the AI credits Copilot recorded ($0.01 each). Supports `COPILOT_HOME` |
+| opencode | `~/.local/share/opencode/opencode*.db`, or pre-SQLite `storage/message/**/*.json` | Reads legacy `message` and current `session_message` tables, including completed compactions; deduplicates migrated message IDs and fork copies; adds reasoning tokens to output; uses recorded costs |
+| pi | `~/.pi/agent/sessions/**/*.jsonl` | Uses recorded costs for assistant turns, cache-warming usage entries, compactions, and branch summaries; deduplicates forked sessions |
+| Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}/conversations/*.db` and `~/.config/antigravity` | Token history decoded from agy CLI and IDE conversation stores, deduplicated across backups by response ID. `ANTIGRAVITY_DATA_DIR` (comma-separated) replaces the default roots |
+| Gemini | `~/.gemini/tmp/**/chats/session-*.json{,l}` plus subagent recordings (and `~/.cache/.gemini/tmp` for macOS sandbox runs) | Token history with dated promotional prices and published long-context tiers |
+| Grok | `~/.grok/sessions/<cwd>/<id>/updates.jsonl` (`GROK_HOME` honored), plus the legacy `~/.grok/logs/unified.jsonl` | Per-model rows from `modelUsage`; uses Grok's billed `costUsdTicks` when stamped, otherwise xAI list prices; fork/resume copies of a turn count once |
 
 ## Quota and billing providers
 
+Tokmon prefers each provider's own CLI. Otherwise it makes the same read-only
+request the official client makes for its own usage screen, with the credential
+that client stored on this machine. It never refreshes or rotates a login the
+official client owns, never reads browser cookies, and never redeems or changes
+anything. When a stored sign-in has expired, open the official tool once.
+
 | Provider | Source | Notes |
 | --- | --- | --- |
-| Copilot | GitHub token from `gh` or VS Code | Premium request and chat quota |
-| Antigravity | Local OAuth state | Per-pool Google Cloud Code quota |
-| Gemini | `~/.gemini/oauth_creds.json` | Google Cloud Code plan and quota |
+| Claude | `/api/oauth/usage` with Claude Code's stored OAuth token (`.credentials.json` or the macOS keychain) | Session, weekly, per-model and per-surface limits, monthly spend, and available free limit resets (shown, never redeemed). `claude setup-token` tokens lack the scope to read usage |
+| Codex | `codex app-server` (`account/rateLimits/read`), then `wham/usage` with the CLI's stored token, then the newest rollout snapshot | Session, weekly or monthly windows; model-specific limits; workspace credit limit; credits; plan. The probe runs read-only with plugins and update checks off |
+| Cursor | Cursor IDE `state.vscdb` sign-in, or the `cursor-agent login` credential | Plan, included-usage percent, spend, on-demand cap, credits, and the weekly pool for unified accounts. On macOS, newer Cursor builds encrypt the token and Tokmon asks once for the "Cursor Safe Storage" keychain item |
+| Copilot | GitHub token from `gh` (`hosts.yml` or `gh auth token`), Copilot CLI, editor plugins, or VS Code | AI-credit (premium), chat and completions quotas, overage, plan. `COPILOT_GITHUB_TOKEN` wins for the default account; `GH_HOST` selects GitHub Enterprise Cloud |
+| opencode | API key stored by opencode (`opencode.db`, `auth.json`, or `OPENCODE_API_KEY`) | OpenCode Go 5-hour, weekly, and monthly allowance. OAuth logins are never read; no key means no request |
+| Antigravity | `agy usage --json` (agy 1.5.22+); IDE-only installs fall back to the IDE's local sign-in | Gemini and Claude/GPT 5-hour and weekly pools. Older agy builds ask you to run `agy update`. `ANTIGRAVITY_CLI_PATH` picks a specific binary |
+| Gemini | `~/.gemini/oauth_creds.json` | Cloud Code plan and Pro / Flash / Flash Lite quota, read with the same calls Gemini CLI makes |
+| Grok | `grok agent stdio` (`_x.ai/billing`), then the CLI's own billing endpoint with the stored `grok login` token | Weekly/monthly credit percent, per-product shares, on-demand spend, prepaid credits, plan |
 
-An expired Gemini token can usually be refreshed by running `gemini` again.
+An expired Gemini access token is renewed in memory from the stored refresh
+token; Tokmon never rewrites `oauth_creds.json`. If that fails, run `gemini`
+again. Since June 18, 2026 Google no longer serves personal, Google AI Pro, or
+Ultra accounts through Gemini CLI sign-in; Tokmon reports this and points to
+Antigravity. `GOOGLE_CLOUD_PROJECT` (or `GOOGLE_CLOUD_PROJECT_ID`) selects the
+quota project, as in Gemini CLI. When `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true`
+keeps the sign-in in the system keychain, quota is unavailable but local history
+still works.
 
 `GEMINI_CLI_HOME` replaces the home directory for Gemini credentials, settings,
 and sessions: Tokmon appends `.gemini` to its value, just as Gemini CLI does.
@@ -31,8 +51,14 @@ It does not expand a literal `~` in this variable.
 
 `PI_CODING_AGENT_DIR` replaces `~/.pi/agent`; sessions are read from its
 `sessions` directory. `PI_CODING_AGENT_SESSION_DIR` selects the session directory
-directly and takes precedence over the agent directory. Pi path overrides support
-`~` expansion and file URLs.
+directly and takes precedence over the agent directory, then a `sessionDir` in
+`<agent dir>/settings.json` (absolute or `~` paths only). The default `sessions`
+directory is always read too, so moving it does not hide older history. Pi path
+overrides support `~` expansion and file URLs.
+
+`OPENCODE_DATA_DIR` (comma-separated) replaces opencode's data directory;
+otherwise Tokmon uses `$XDG_DATA_HOME/opencode` when that variable is absolute,
+then `~/.local/share/opencode`. `OPENCODE_DB` names a specific database file.
 
 An explicitly configured account home takes precedence over these environment
 variables. Gemini then uses `<home>/.gemini`, and pi uses
@@ -43,8 +69,11 @@ variables. Gemini then uses `<home>/.gemini`, and pi uses
 Where a tool records its own cost, Tokmon uses that value. Otherwise it applies
 the published model price to input, output, cache-create, and cache-read tokens.
 Cache reads use the discounted cache rate. Gemini promotional prices use each
-entry's timestamp. Gemini and Grok apply published long-context rates per request,
-including cached prompt tokens when checking the 200,000-token threshold.
+entry's timestamp. Gemini applies published long-context rates per request,
+including cached prompt tokens when checking the 200,000-token threshold. Grok
+bills a whole request at the long-context rate once its prompt reaches 200,000
+tokens; its logs record whole turns, so Tokmon applies that tier when the turn's
+average prompt per model call reaches the threshold.
 
 These totals are API-equivalent estimates. Subscription plans do not turn a
 local estimate into an invoice.

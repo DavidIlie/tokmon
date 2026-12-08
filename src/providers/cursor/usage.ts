@@ -1,128 +1,111 @@
-import { cursorStateDb } from './billing'
-import { runSqlite } from './sqlite'
-import { type Entry, summarize, tabulate, safeNum, dashboardSince, tableSince } from '../usage-core'
+import { type Entry, summarize, tabulate, dashboardSince, tableSince } from '../usage-core'
 import { dayKey } from '../../tz'
 import { cursorUsageTable } from './composer'
-import type { DashboardData, TableData, TableRow } from '../../types'
-import { timestampMs } from '../_shared/time'
+import type { DashboardData, TableData } from '../../types'
+import { resolveCursorCredential } from './auth'
+import { fetchScope, fetchTeamScopes, httpPageFetcher, scopeEntries, scopeKey, type Scope } from './events'
 
-const EVENTS_URL = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetFilteredUsageEvents'
+const DAY_MS = 86_400_000
 const WINDOW_DAYS = 90
-const PAGE_SIZE = 1000
-const MAX_PAGES = 12
 const CACHE_TTL_MS = 60_000
+/** Re-read the whole window this often so late-arriving or corrected events heal. */
+const FULL_REFRESH_MS = 6 * 3_600_000
+/** Incremental refreshes re-read this much history before the last covered instant. */
+const INCREMENTAL_OVERLAP_MS = 2 * 3_600_000
+const TEAM_SCOPES_TTL_MS = 3_600_000
 
-const SKIP_KINDS = new Set(['USAGE_EVENT_KIND_ABORTED_NOT_CHARGED', 'USAGE_EVENT_KIND_ERRORED_NOT_CHARGED'])
-
-interface TokenUsage { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; totalCents?: number }
-interface UsageEvent { timestamp?: string; model?: string; kind?: string; chargedCents?: number; tokenUsage?: TokenUsage }
-interface EventsResponse { totalUsageEventsCount?: number; usageEventsDisplay?: UsageEvent[] }
-
-type CacheSlot = { at: number; entries: Entry[]; complete: boolean }
+interface CacheSlot {
+  /** Account the rows belong to; a different signed-in account starts over. */
+  subject: string | null
+  at: number
+  fullAt: number
+  coveredUntil: number
+  scopes: Scope[]
+  scopesAt: number
+  entries: Map<string, Entry[]>
+}
 const apiCache = new Map<string, CacheSlot>()
 const apiInflight = new Map<string, Promise<{ entries: Entry[]; complete: boolean }>>()
 
-async function readToken(homeDir?: string): Promise<string | null> {
-  const r = await runSqlite(cursorStateDb(homeDir), "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken' LIMIT 1;")
-  const raw = r.status === 'ok' ? r.rows[0]?.value : undefined
-  if (typeof raw !== 'string' || !raw.trim()) return null
-  return raw.trim().replace(/^"|"$/g, '')
+/** Test hook. */
+export function resetCursorUsageCacheForTests(): void {
+  apiCache.clear()
+  apiInflight.clear()
 }
 
-async function fetchPage(token: string, startMs: number, endMs: number, page: number): Promise<EventsResponse | null> {
-  try {
-    const res = await fetch(EVENTS_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'User-Agent': 'tokmon',
-      },
-      body: JSON.stringify({ startDate: String(startMs), endDate: String(endMs), page, pageSize: PAGE_SIZE }),
-      signal: AbortSignal.timeout(15_000),
+function flatten(map: Map<string, Entry[]>): Entry[] {
+  return [...map.values()].flat()
+}
+
+async function refreshApiEntries(homeDir: string | undefined): Promise<{ entries: Entry[]; complete: boolean }> {
+  const cacheKey = homeDir ?? ''
+  const cached = apiCache.get(cacheKey)
+  // Checked before the credential: resolving it reads SQLite and, on macOS,
+  // possibly the keychain, which a 2 s usage tick must not repeat.
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return { entries: flatten(cached.entries), complete: true }
+  const cred = await resolveCursorCredential(homeDir)
+  if (cred.kind !== 'ok') return { entries: [], complete: true }
+  const { token } = cred.credential
+  const subject = cred.credential.subject ?? null
+  const now = Date.now()
+  const slot = cached && cached.subject === subject ? cached : undefined
+
+  const windowStart = now - WINDOW_DAYS * DAY_MS
+  const incremental = slot !== undefined && now - slot.fullAt < FULL_REFRESH_MS
+  const since = incremental ? Math.max(windowStart, slot!.coveredUntil - INCREMENTAL_OVERLAP_MS) : windowStart
+
+  let teams = slot && now - slot.scopesAt < TEAM_SCOPES_TTL_MS ? slot.scopes : null
+  let scopesAt = slot?.scopesAt ?? 0
+  if (teams === null) {
+    const fetched = await fetchTeamScopes(token)
+    teams = fetched ?? slot?.scopes ?? []
+    if (fetched) scopesAt = now
+  }
+
+  const scopes: Scope[] = [{}, ...teams]
+  const fetchPage = httpPageFetcher(token, since, now)
+  const next = new Map<string, Entry[]>()
+  let complete = true
+  // Scopes run one after another: a team member typically has one or two, and
+  // sequential paging keeps the request rate to the dashboard modest.
+  for (const scope of scopes) {
+    const key = scopeKey(scope)
+    const result = await fetchScope(fetchPage, scope)
+    if (result.authFailed) {
+      // Expired or revoked session: surface what we already had, refresh nothing.
+      return { entries: slot ? flatten(slot.entries) : [], complete: false }
+    }
+    if (!result.complete) complete = false
+    const fresh = scopeEntries(result.events, key, since, now)
+    const kept = incremental ? (slot!.entries.get(key) ?? []).filter(e => e.ts >= windowStart && e.ts < since) : []
+    next.set(key, [...kept, ...fresh])
+  }
+
+  // Only cache complete reads so a blip can't suppress local composer rows for a minute.
+  if (complete) {
+    apiCache.set(cacheKey, {
+      subject,
+      at: now,
+      fullAt: incremental ? slot!.fullAt : now,
+      coveredUntil: now,
+      scopes: teams,
+      scopesAt,
+      entries: next,
     })
-    if (!res.ok) return null
-    return await res.json() as EventsResponse
-  } catch {
-    return null
   }
-}
-
-function eventToEntry(e: UsageEvent): Entry | null {
-  if (e.kind && SKIP_KINDS.has(e.kind)) return null
-  const rawTs = e.timestamp
-  const ts = timestampMs(rawTs)
-  if (ts === null) return null
-  const tu = e.tokenUsage ?? {}
-  const input = safeNum(tu.inputTokens)
-  const output = safeNum(tu.outputTokens)
-  const cacheRead = safeNum(tu.cacheReadTokens)
-  const charged = Number(e.chargedCents)
-  const totalCents = Number(tu.totalCents)
-  const cents = Number.isFinite(charged) && charged > 0
-    ? charged
-    : (Number.isFinite(totalCents) && totalCents > 0 ? totalCents : 0)
-  const cost = cents > 0 ? cents / 100 : 0
-  if (cost <= 0 && input + output + cacheRead === 0) return null
-  return {
-    ts,
-    id: `${ts}|${e.model ?? ''}|${input}|${output}|${cacheRead}|${cents}`,
-    model: String(e.model ?? 'unknown'),
-    cost,
-    input,
-    output,
-    cacheCreate: 0,
-    cacheRead,
-    cacheSavings: 0,
-    count: 1,
-  }
+  return { entries: flatten(next), complete }
 }
 
 async function fetchApiEntries(homeDir?: string): Promise<{ entries: Entry[]; complete: boolean }> {
-  const cacheKey = homeDir ?? ''
-  const hit = apiCache.get(cacheKey)
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return { entries: hit.entries, complete: hit.complete }
-
-  const existing = apiInflight.get(cacheKey)
+  const inflightKey = homeDir ?? ''
+  const existing = apiInflight.get(inflightKey)
   if (existing) return existing
-
-  const promise = (async () => {
-    const token = await readToken(homeDir)
-    if (!token) return { entries: [] as Entry[], complete: true }
-
-    const endMs = Date.now()
-    const startMs = endMs - WINDOW_DAYS * 86_400_000
-    const events: UsageEvent[] = []
-    let complete = true
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      const resp = await fetchPage(token, startMs, endMs, page)
-      if (!resp) {
-        // Transient failure mid-pagination — do not treat as authoritative.
-        complete = false
-        break
-      }
-      const batch = resp.usageEventsDisplay ?? []
-      events.push(...batch)
-      if (batch.length < PAGE_SIZE) break
-      if (page === MAX_PAGES) complete = false // hit ceiling; may be truncated
-    }
-
-    const entries: Entry[] = []
-    for (const e of events) {
-      const entry = eventToEntry(e)
-      if (entry) entries.push(entry)
-    }
-    // Only cache complete fetches so a blip can't suppress local composer rows for 60s.
-    if (complete) apiCache.set(cacheKey, { at: Date.now(), entries, complete: true })
-    return { entries, complete }
-  })()
-
-  apiInflight.set(cacheKey, promise)
+  const promise = refreshApiEntries(homeDir)
+  apiInflight.set(inflightKey, promise)
   try {
     return await promise
   } finally {
-    apiInflight.delete(cacheKey)
+    apiInflight.delete(inflightKey)
   }
 }
 
