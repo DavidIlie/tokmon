@@ -381,7 +381,7 @@ export function providerFreshness(
   }
 }
 
-// ── Pins (provider-scoped, max 2, ordered = menu-bar order) ───────────────────
+// ── Pins (provider-scoped, max MAX_PINS, ordered = menu-bar order) ────────────
 export const MAX_PINS = MAX_PINNED_PROVIDERS
 
 function dedupeCap(ids: readonly string[], knownIds: ReadonlySet<string>): string[] {
@@ -397,7 +397,7 @@ function dedupeCap(ids: readonly string[], knownIds: ReadonlySet<string>): strin
 }
 
 /**
- * The effective provider-pin list (menu-bar order, ≤2). Prefers the provider-scoped
+ * The effective provider-pin list (menu-bar order, ≤MAX_PINS). Prefers the provider-scoped
  * `tray.pinnedProviders`; when absent it tolerantly migrates legacy account-scoped
  * pins (`tray.pins`/`pinnedAccount`) to provider ids using the live snapshot. Already
  * provider-shaped legacy ids stay valid. Unknown ids are dropped, order preserved.
@@ -434,7 +434,7 @@ export function readPins(config: Config): string[] {
 
 export interface PinToggleResult {
   pins: string[]
-  /** True when a third pin was rejected — the caller shows the "Up to 2 pins" toast. */
+  /** True when a pin past MAX_PINS was rejected — the caller shows the "Up to N" toast. */
   rejected: boolean
 }
 

@@ -209,7 +209,7 @@ async function bootstrap(): Promise<void> {
     })
   }
 
-  // Provider-scoped pins (menu-bar order, ≤2), migrated from legacy account pins.
+  // Provider-scoped pins (menu-bar order, ≤MAX_PINS), migrated from legacy account pins.
   const validPinnedProviders = (): string[] => {
     const current = state.get()
     if (!current.snapshot || !current.config) return []

@@ -5,10 +5,10 @@ and Linux. It does not create a normal dock or taskbar window.
 
 ## Menu-bar summary
 
-On macOS, pin up to two providers from their cards in the desktop overview. The
-pin control shows each provider's fixed left-to-right position; Option-clicking
-a third provider replaces position two. Activity is shown separately and never
-replaces a pin or silently reorders providers.
+On macOS, pin up to three providers from their cards in the desktop overview.
+The pin control shows each provider's fixed left-to-right position;
+Option-clicking a fourth provider replaces position three. Activity is shown
+separately and never replaces a pin or silently reorders providers.
 
 The Menu Bar settings page is a live builder backed by the same renderer as the
 real status item. Choose provider marks, usage or today's compact token total
