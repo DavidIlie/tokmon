@@ -1,139 +1,137 @@
 import { readJson } from '../../http'
-import type { Account, BillingResult, Metric } from '../types'
+import type { Account, BillingResult } from '../types'
 import { identityFields } from '../_shared/identity'
-import { finite, numberValue, percentMetric } from '../_shared/metric'
-import { msToIso, timestampMs } from '../_shared/time'
-import { grokClientVersion, readGrokAuth, readGrokIdentity } from './identity'
+import { ACP_METHOD_NOT_FOUND, fetchGrokAcpBilling, type GrokAcpResult } from './acp'
+import { grokCreditMetrics, grokPlanName, parseGrokCredits, type GrokCreditsSnapshot } from './credits'
+import {
+  grokAuthExpired,
+  grokAuthHome,
+  grokClientVersion,
+  isGrokApiKey,
+  readGrokAuth,
+  readGrokIdentity,
+  type GrokAuthEntry,
+  type GrokIdentity,
+} from './identity'
 
-const DEFAULT_BILLING_BASE = 'https://grok.com'
-const BILLING_PATH = '/billing?format=credits'
+// The Grok CLI's own billing backend. Fixed host: the session bearer is never sent anywhere
+// else (GROK_CLI_CHAT_PROXY_BASE_URL redirects inference, not this read).
+const PROXY_BASE = 'https://cli-chat-proxy.grok.com'
+const BILLING_URL = `${PROXY_BASE}/v1/billing?format=credits`
+const SETTINGS_URL = `${PROXY_BASE}/v1/settings`
+const BILLING_TIMEOUT_MS = 12_000
+const SETTINGS_TIMEOUT_MS = 2_000
 
-function billingBase(): string {
-  // Billing is grok.com-only. Never redirect the session bearer via env
-  // (GROK_CLI_CHAT_PROXY_BASE_URL is inference; shipping OIDC tokens there is unsafe).
-  return DEFAULT_BILLING_BASE
+export interface GrokBillingDeps {
+  acp?: (grokHome: string | undefined) => Promise<GrokAcpResult>
+  fetch?: typeof fetch
 }
 
-function num(v: unknown): number | undefined {
-  return numberValue(v) ?? (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
-}
-
-export async function grokBilling(account: Account): Promise<BillingResult> {
-  const identity = readGrokIdentity(account.homeDir)
-  const auth = readGrokAuth(account.homeDir)
-  if (!auth?.key) {
-    return {
-      plan: null,
-      metrics: [],
-      error: 'Not signed in — run `grok login`',
-      ...identityFields(identity),
-    }
+function proxyHeaders(auth: GrokAuthEntry, homeDir?: string): Record<string, string> {
+  const version = grokClientVersion(homeDir)
+  return {
+    Authorization: `Bearer ${auth.key}`,
+    // The CLI-proxy only accepts the CLI's OIDC token when told which auth scheme it is.
+    'x-xai-token-auth': 'xai-grok-cli',
+    ...(version ? { 'x-grok-client-version': version } : {}),
+    Accept: 'application/json',
+    'User-Agent': 'tokmon',
   }
+}
 
-  const version = grokClientVersion(account.homeDir)
+type ProxyOutcome =
+  | { ok: true; snapshot: GrokCreditsSnapshot }
+  | { ok: false; error: string; auth?: boolean }
+
+async function fetchProxyBilling(auth: GrokAuthEntry, homeDir: string | undefined, doFetch: typeof fetch): Promise<ProxyOutcome> {
   try {
-    const res = await fetch(`${billingBase()}${BILLING_PATH}`, {
-      headers: {
-        Authorization: `Bearer ${auth.key}`,
-        'x-grok-client-version': version,
-        Accept: 'application/json',
-        'User-Agent': 'tokmon',
-      },
-      signal: AbortSignal.timeout(12_000),
+    const res = await doFetch(BILLING_URL, {
+      headers: proxyHeaders(auth, homeDir),
+      signal: AbortSignal.timeout(BILLING_TIMEOUT_MS),
     })
     if (res.status === 401 || res.status === 403) {
-      return {
-        plan: null,
-        metrics: [],
-        error: 'Billing requires grok.com auth — run `grok login`',
-        ...identityFields(identity),
-      }
+      return { ok: false, auth: true, error: 'Grok sign-in was rejected — open `grok` (or run `grok login`) to refresh it' }
     }
-    if (!res.ok) {
-      return {
-        plan: null,
-        metrics: [],
-        error: `Billing HTTP ${res.status}`,
-        ...identityFields(identity),
-      }
-    }
-    const data = await readJson<any>(res)
-    if (!data || typeof data !== 'object') {
-      return { plan: null, metrics: [], error: 'Empty billing response', ...identityFields(identity) }
-    }
-
-    // Response may be flat BillingConfig or wrapped { config / billing / data }.
-    const cfg = data.currentPeriod !== undefined || data.creditUsagePercent !== undefined
-      ? data
-      : (data.config ?? data.billing ?? data.data ?? data)
-
-    const metrics: Metric[] = []
-    const usagePct = num(cfg.creditUsagePercent)
-    if (usagePct !== undefined) {
-      const end = timestampMs(cfg.billingPeriodEnd ?? cfg.currentPeriod?.end ?? cfg.currentPeriod?.billingPeriodEnd)
-      metrics.push(percentMetric('Credits', finite(usagePct), end ? msToIso(end) : null, true))
-    }
-
-    const monthlyLimit = num(cfg.monthlyLimit)
-    const includedUsed = num(cfg.includedUsed ?? cfg.currentPeriod?.includedUsed ?? cfg.totalUsed)
-    if (monthlyLimit !== undefined && monthlyLimit > 0 && includedUsed !== undefined) {
-      metrics.push({
-        label: 'Included',
-        used: includedUsed,
-        limit: monthlyLimit,
-        format: { kind: 'count' },
-        primary: metrics.length === 0,
-      })
-    }
-
-    const onDemandCap = num(cfg.onDemandCap)
-    const onDemandUsed = num(cfg.onDemandUsed)
-    if (onDemandCap !== undefined && onDemandCap > 0) {
-      metrics.push({
-        label: 'On-demand',
-        used: onDemandUsed ?? 0,
-        limit: onDemandCap,
-        format: { kind: 'dollars' },
-      })
-    } else if (onDemandUsed !== undefined && onDemandUsed > 0) {
-      metrics.push({
-        label: 'On-demand',
-        used: onDemandUsed,
-        limit: null,
-        format: { kind: 'dollars' },
-      })
-    }
-
-    const prepaid = num(cfg.prepaidBalance)
-    if (prepaid !== undefined) {
-      metrics.push({
-        label: 'Credits left',
-        used: prepaid,
-        limit: null,
-        format: { kind: 'dollars' },
-      })
-    }
-
-    const plan = typeof cfg.plan === 'string' && cfg.plan.trim()
-      ? cfg.plan.trim()
-      : cfg.isUnifiedBillingUser === true
-        ? 'SuperGrok'
-        : identity.tier !== undefined
-          ? `Tier ${identity.tier}`
-          : 'Grok'
-
-    return {
-      plan,
-      metrics,
-      error: metrics.length ? null : 'No billing metrics',
-      ...identityFields(identity),
-    }
+    if (!res.ok) return { ok: false, error: `Billing HTTP ${res.status}` }
+    const snapshot = parseGrokCredits(await readJson<unknown>(res))
+    return snapshot ? { ok: true, snapshot } : { ok: false, error: 'Grok billing returned no usage' }
   } catch (err) {
-    return {
-      plan: null,
-      metrics: [],
-      error: err instanceof Error ? err.message : 'Billing request failed',
-      ...identityFields(identity),
+    return { ok: false, error: err instanceof Error ? err.message : 'Billing request failed' }
+  }
+}
+
+/** Plan names live on /v1/settings, not on the credits payload. Best effort, short budget. */
+async function fetchSettingsTier(auth: GrokAuthEntry, homeDir: string | undefined, doFetch: typeof fetch): Promise<string | null> {
+  try {
+    const res = await doFetch(SETTINGS_URL, {
+      headers: proxyHeaders(auth, homeDir),
+      signal: AbortSignal.timeout(SETTINGS_TIMEOUT_MS),
+    })
+    if (!res.ok) return null
+    const data = await readJson<any>(res)
+    return grokPlanName(data?.subscription_tier_display)
+  } catch {
+    return null
+  }
+}
+
+function fallbackPlan(identity: GrokIdentity): string {
+  if (identity.authMode?.toLowerCase() === 'oidc') return 'SuperGrok'
+  return identity.tier !== undefined ? `Tier ${identity.tier}` : 'Grok'
+}
+
+function result(snapshot: GrokCreditsSnapshot, plan: string, identity: GrokIdentity): BillingResult {
+  const metrics = grokCreditMetrics(snapshot)
+  return {
+    plan,
+    metrics,
+    error: metrics.length ? null : 'Grok billing reported no usage',
+    ...identityFields(identity),
+  }
+}
+
+export async function grokBilling(account: Account, deps: GrokBillingDeps = {}): Promise<BillingResult> {
+  const doFetch = deps.fetch ?? fetch
+  const identity = readGrokIdentity(account.homeDir)
+  const auth = readGrokAuth(account.homeDir)
+  const usableAuth = auth && !isGrokApiKey(auth.key) ? auth : null
+  const isTeam = identity.principalType?.toLowerCase() === 'team'
+  const fail = (error: string, plan: string | null = null): BillingResult =>
+    ({ plan, metrics: [], error, ...identityFields(identity) })
+
+  // 1. The official CLI over ACP. It reads and refreshes its own login. An alternate account
+  // runs it against that account's GROK_HOME; without one the CLI would answer for the default login.
+  const grokHome = account.homeDir ? grokAuthHome(account.homeDir) ?? null : undefined
+  const acp: GrokAcpResult = grokHome === null
+    ? { ok: false, reason: 'missing', message: 'No Grok login for this account' }
+    : await (deps.acp ?? (home => fetchGrokAcpBilling({ grokHome: home })))(grokHome)
+  if (acp.ok) {
+    const snapshot = parseGrokCredits(acp.result)
+    if (snapshot && (snapshot.usedPercent !== null || snapshot.prepaidUsd !== null)) {
+      const tier = snapshot.subscriptionTier
+        ?? (usableAuth && !grokAuthExpired(usableAuth) ? await fetchSettingsTier(usableAuth, account.homeDir, doFetch) : null)
+      return result(snapshot, tier ?? fallbackPlan(identity), identity)
     }
   }
+  const acpUnsupported = !acp.ok && acp.code === ACP_METHOD_NOT_FOUND
+
+  // 2. The same read-only endpoint the CLI calls, with the CLI's stored login. Never refreshed here.
+  if (!usableAuth) {
+    if (!acp.ok && acp.reason === 'failed' && !acpUnsupported) return fail(acp.message)
+    return fail(auth ? 'Grok billing needs a grok.com login — run `grok login`' : 'Not signed in — run `grok login`')
+  }
+  if (grokAuthExpired(usableAuth)) {
+    return fail('Grok sign-in expired — open `grok` to refresh it')
+  }
+  const [proxy, tier] = await Promise.all([
+    fetchProxyBilling(usableAuth, account.homeDir, doFetch),
+    fetchSettingsTier(usableAuth, account.homeDir, doFetch),
+  ])
+  if (proxy.ok) {
+    return result(proxy.snapshot, tier ?? proxy.snapshot.subscriptionTier ?? fallbackPlan(identity), identity)
+  }
+  if (isTeam && (acpUnsupported || !proxy.auth)) {
+    return fail('Grok team usage is not available from the CLI billing surface', tier ?? fallbackPlan(identity))
+  }
+  return fail(proxy.error, tier)
 }

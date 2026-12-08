@@ -1,9 +1,9 @@
 import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { readJson } from '../../http'
-import { runSqlite, type SqliteStatus } from '../cursor/sqlite'
 
 const GOOGLE_OAUTH_URL = 'https://oauth2.googleapis.com/token'
 
@@ -20,145 +20,44 @@ interface GoogleOAuthClient {
 // call, or one blip permanently breaks token refresh in the long-running daemon.
 let cachedClient: GoogleOAuthClient | undefined
 
-const OAUTH_TOKEN_KEY = 'antigravityUnifiedStateSync.oauthToken'
-const OAUTH_TOKEN_SENTINEL = 'oauthTokenInfoSentinelKey'
-
 export interface CloudCodeToken {
   accessToken: string | null
   refreshToken?: string | null
   expirySeconds?: number | null
 }
 
-interface ProtoField {
-  type: number
-  value?: number
-  data?: Uint8Array
+// Unbundled gemini-cli-core keeps the constants in their own module, separated
+// by comments, so the adjacent-pair regex above cannot match. Accept the file
+// only when it names exactly one client id and one secret, so an id is never
+// paired with an unrelated secret.
+const OAUTH_CLIENT_ID_REGEX = /OAUTH_CLIENT_ID\s*=\s*["']([0-9]{6,}-[a-z0-9]+\.apps\.googleusercontent\.com)["']/g
+const OAUTH_CLIENT_SECRET_REGEX = /OAUTH_CLIENT_SECRET\s*=\s*["'](GOCSPX-[A-Za-z0-9_-]+)["']/g
+const CORE_OAUTH_MODULE = join('dist', 'src', 'code_assist', 'oauth2.js')
+
+export function parseGoogleOAuthClient(contents: string): GoogleOAuthClient | null {
+  const paired = GOOGLE_OAUTH_CLIENT_REGEX.exec(contents)
+  if (paired) return { clientId: paired[1], clientSecret: paired[2] }
+  const ids = [...new Set([...contents.matchAll(OAUTH_CLIENT_ID_REGEX)].map(m => m[1]))]
+  const secrets = [...new Set([...contents.matchAll(OAUTH_CLIENT_SECRET_REGEX)].map(m => m[1]))]
+  return ids.length === 1 && secrets.length === 1 ? { clientId: ids[0], clientSecret: secrets[0] } : null
 }
 
-function readVarint(bytes: Uint8Array, start: number): { value: number; pos: number } | null {
-  let value = 0
-  let shift = 0
-  let pos = start
-  while (pos < bytes.length) {
-    const b = bytes[pos++]
-    value += (b & 0x7f) * Math.pow(2, shift)
-    if ((b & 0x80) === 0) return { value, pos }
-    shift += 7
+function geminiPackageRoots(): string[] {
+  const roots: string[] = []
+  const addRoot = (nodeModulesRoot: string) => {
+    if (nodeModulesRoot) roots.push(join(nodeModulesRoot, '@google', 'gemini-cli'))
   }
-  return null
-}
-
-function readFields(bytes: Uint8Array): Record<number, ProtoField> {
-  const fields: Record<number, ProtoField> = {}
-  let pos = 0
-  while (pos < bytes.length) {
-    const tag = readVarint(bytes, pos)
-    if (!tag) break
-    pos = tag.pos
-    const fieldNum = Math.floor(tag.value / 8)
-    const wireType = tag.value % 8
-    if (wireType === 0) {
-      const val = readVarint(bytes, pos)
-      if (!val) break
-      fields[fieldNum] = { type: 0, value: val.value }
-      pos = val.pos
-    } else if (wireType === 1) {
-      if (pos + 8 > bytes.length) break
-      pos += 8
-    } else if (wireType === 2) {
-      const len = readVarint(bytes, pos)
-      if (!len) break
-      pos = len.pos
-      if (pos + len.value > bytes.length) break
-      fields[fieldNum] = { type: 2, data: bytes.slice(pos, pos + len.value) }
-      pos += len.value
-    } else if (wireType === 5) {
-      if (pos + 4 > bytes.length) break
-      pos += 4
-    } else {
-      break
-    }
-  }
-  return fields
-}
-
-function utf8(data: Uint8Array): string {
-  return Buffer.from(data).toString('utf8')
-}
-
-function decodeBase64(text: string): Uint8Array | null {
-  try {
-    return Buffer.from(text, 'base64')
-  } catch {
-    return null
-  }
-}
-
-function unwrapKeyringBase64(raw: string): string {
-  const text = raw.trim()
-  if (!text.startsWith('go-keyring-base64:')) return text
-  const decoded = decodeBase64(text.slice('go-keyring-base64:'.length))
-  return decoded ? utf8(decoded).trim() : text
-}
-
-function unwrapOAuthSentinel(base64Text: string): Uint8Array | null {
-  const outerBytes = decodeBase64(unwrapKeyringBase64(base64Text))
-  if (!outerBytes) return null
-  const outer = readFields(outerBytes)
-  if (outer[1]?.type !== 2 || !outer[1].data) return null
-  const wrapper = readFields(outer[1].data)
-  const sentinel = wrapper[1]?.type === 2 && wrapper[1].data ? utf8(wrapper[1].data) : null
-  const payload = wrapper[2]?.type === 2 ? wrapper[2].data : null
-  if (sentinel !== OAUTH_TOKEN_SENTINEL || !payload) return null
-  const payloadFields = readFields(payload)
-  if (payloadFields[1]?.type !== 2 || !payloadFields[1].data) return null
-  const innerText = utf8(payloadFields[1].data).trim()
-  return innerText ? decodeBase64(innerText) : null
-}
-
-export async function readAntigravityOAuthToken(db: string): Promise<{ token: CloudCodeToken | null; status: SqliteStatus }> {
-  const r = await runSqlite(db, 'SELECT value FROM ItemTable WHERE key=? LIMIT 1;', [OAUTH_TOKEN_KEY])
-  if (r.status !== 'ok') return { token: null, status: r.status }
-  const raw = r.rows[0]?.value
-  if (typeof raw !== 'string' || !raw.trim()) return { token: null, status: 'ok' }
-  const inner = unwrapOAuthSentinel(raw)
-  if (!inner) return { token: null, status: 'ok' }
-  const fields = readFields(inner)
-  const accessToken = fields[1]?.type === 2 && fields[1].data ? utf8(fields[1].data) : null
-  const refreshToken = fields[3]?.type === 2 && fields[3].data ? utf8(fields[3].data) : null
-  let expirySeconds: number | null = null
-  if (fields[4]?.type === 2 && fields[4].data) {
-    const ts = readFields(fields[4].data)
-    expirySeconds = ts[1]?.type === 0 && typeof ts[1].value === 'number' ? ts[1].value : null
-  }
-  if (!accessToken && !refreshToken) return { token: null, status: 'ok' }
-  return { token: { accessToken, refreshToken, expirySeconds }, status: 'ok' }
-}
-
-function geminiBundleCandidates(): string[] {
-  const candidates: string[] = []
-  const addBundle = (nodeModulesRoot: string) => {
-    if (!nodeModulesRoot) return
-    candidates.push(join(nodeModulesRoot, '@google', 'gemini-cli', 'bundle'))
-  }
-
-  try {
-    const which = process.platform === 'win32'
-      ? spawnSync('where', ['gemini'], { encoding: 'utf8', timeout: 5000 })
-      : spawnSync('sh', ['-lc', 'command -v gemini'], { encoding: 'utf8', timeout: 5000 })
-    const resolved = typeof which.stdout === 'string' ? which.stdout.trim().split('\n')[0]?.trim() : ''
-    if (resolved) candidates.push(resolved)
-  } catch {
-  }
-
   const home = homedir()
   if (process.platform === 'win32') {
-    addBundle(join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm', 'node_modules'))
+    addRoot(join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm', 'node_modules'))
   } else {
-    addBundle('/opt/homebrew/lib/node_modules')
-    addBundle('/usr/local/lib/node_modules')
-    addBundle(join(home, '.local', 'share', 'node_modules'))
-    addBundle(join(home, '.bun', 'install', 'global', 'node_modules'))
+    addRoot('/opt/homebrew/lib/node_modules')
+    addRoot('/usr/local/lib/node_modules')
+    addRoot('/opt/homebrew/opt/gemini-cli/libexec/lib/node_modules')
+    addRoot('/usr/local/opt/gemini-cli/libexec/lib/node_modules')
+    addRoot(join(home, '.npm-global', 'lib', 'node_modules'))
+    addRoot(join(home, '.local', 'share', 'node_modules'))
+    addRoot(join(home, '.bun', 'install', 'global', 'node_modules'))
   }
 
   try {
@@ -169,21 +68,47 @@ function geminiBundleCandidates(): string[] {
     })
     const root = typeof prefix.stdout === 'string' ? prefix.stdout.trim() : ''
     if (root && root !== 'undefined') {
-      addBundle(process.platform === 'win32' ? join(root, 'node_modules') : join(root, 'lib', 'node_modules'))
+      addRoot(process.platform === 'win32' ? join(root, 'node_modules') : join(root, 'lib', 'node_modules'))
     }
   } catch {
   }
-
-  return [...new Set(candidates.filter(Boolean))]
+  return roots
 }
 
-async function resolveBundleDir(candidate: string): Promise<string | null> {
+function resolvedGeminiBinary(): string | null {
   try {
-    if (candidate.endsWith(`${join('@google', 'gemini-cli', 'bundle')}`)) {
-      return candidate
-    }
-    const real = await realpath(candidate)
-    return dirname(real)
+    const which = process.platform === 'win32'
+      ? spawnSync('where', ['gemini'], { encoding: 'utf8', timeout: 5000 })
+      : spawnSync('sh', ['-lc', 'command -v gemini'], { encoding: 'utf8', timeout: 5000 })
+    const resolved = typeof which.stdout === 'string' ? which.stdout.trim().split('\n')[0]?.trim() : ''
+    return resolved || null
+  } catch {
+    return null
+  }
+}
+
+// Walks up from the real `gemini` binary to the @google/gemini-cli package root.
+// Bounded so an unrelated install higher up the tree cannot be picked instead.
+async function packageRootFromBinary(binary: string): Promise<string | null> {
+  let dir: string
+  try { dir = dirname(await realpath(binary)) } catch { return null }
+  for (let i = 0; i < 8; i++) {
+    try {
+      const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
+      if (pkg?.name === '@google/gemini-cli') return dir
+    } catch {}
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+async function readSmallFile(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path)
+    if (!info.isFile() || info.size > MAX_BUNDLE_READ) return null
+    return await readFile(path, 'utf8')
   } catch {
     return null
   }
@@ -196,28 +121,44 @@ async function scanBundleDir(dir: string): Promise<GoogleOAuthClient | null> {
   } catch {
     return null
   }
-  const targets = entries.filter(name => name === 'gemini.js' || (name.startsWith('chunk-') && name.endsWith('.js')))
+  const targets = entries.filter(name => name === 'gemini.js' || (name.endsWith('.js') && name.startsWith('chunk-')))
   for (const name of targets) {
-    const filePath = join(dir, name)
-    try {
-      const info = await stat(filePath)
-      if (!info.isFile() || info.size > MAX_BUNDLE_READ) continue
-      const contents = await readFile(filePath, 'utf8')
-      if (!contents.includes('OAUTH_CLIENT_SECRET')) continue
-      const match = GOOGLE_OAUTH_CLIENT_REGEX.exec(contents)
-      if (match) return { clientId: match[1], clientSecret: match[2] }
-    } catch {
-    }
+    const contents = await readSmallFile(join(dir, name))
+    if (!contents || !contents.includes('OAUTH_CLIENT_SECRET')) continue
+    const found = parseGoogleOAuthClient(contents)
+    if (found) return found
   }
   return null
 }
 
+async function scanPackageRoot(root: string): Promise<GoogleOAuthClient | null> {
+  for (const file of [
+    join(root, CORE_OAUTH_MODULE),
+    join(root, 'node_modules', '@google', 'gemini-cli-core', CORE_OAUTH_MODULE),
+    join(dirname(root), 'gemini-cli-core', CORE_OAUTH_MODULE),
+  ]) {
+    const contents = await readSmallFile(file)
+    const found = contents ? parseGoogleOAuthClient(contents) : null
+    if (found) return found
+  }
+  return scanBundleDir(join(root, 'bundle'))
+}
+
 async function discoverGoogleOAuthClient(): Promise<GoogleOAuthClient | null> {
   try {
-    for (const candidate of geminiBundleCandidates()) {
-      const dir = await resolveBundleDir(candidate)
-      if (!dir) continue
-      const found = await scanBundleDir(dir)
+    const binary = resolvedGeminiBinary()
+    if (binary) {
+      const root = await packageRootFromBinary(binary)
+      const found = root ? await scanPackageRoot(root) : null
+      if (found) return found
+      // Older layouts symlink straight into the bundle directory.
+      try {
+        const fromBundle = await scanBundleDir(dirname(await realpath(binary)))
+        if (fromBundle) return fromBundle
+      } catch {}
+    }
+    for (const root of [...new Set(geminiPackageRoots())]) {
+      const found = await scanPackageRoot(root)
       if (found) return found
     }
   } catch {
@@ -229,10 +170,21 @@ async function discoverGoogleOAuthClient(): Promise<GoogleOAuthClient | null> {
 // npm/gemini or touching the filesystem.
 let discoverClient: () => Promise<GoogleOAuthClient | null> = discoverGoogleOAuthClient
 
+function envClient(): GoogleOAuthClient | null {
+  for (const [idKey, secretKey] of [
+    ['TOKMON_GOOGLE_CLIENT_ID', 'TOKMON_GOOGLE_CLIENT_SECRET'],
+    ['GEMINI_OAUTH_CLIENT_ID', 'GEMINI_OAUTH_CLIENT_SECRET'],
+  ] as const) {
+    const clientId = process.env[idKey]?.trim()
+    const clientSecret = process.env[secretKey]?.trim()
+    if (clientId && clientSecret) return { clientId, clientSecret }
+  }
+  return null
+}
+
 export async function resolveGoogleClient(): Promise<GoogleOAuthClient | null> {
-  const envId = process.env.TOKMON_GOOGLE_CLIENT_ID?.trim()
-  const envSecret = process.env.TOKMON_GOOGLE_CLIENT_SECRET?.trim()
-  if (envId && envSecret) return { clientId: envId, clientSecret: envSecret }
+  const fromEnv = envClient()
+  if (fromEnv) return fromEnv
   if (cachedClient == null) {
     const client = await discoverClient()
     if (client) cachedClient = client
@@ -245,12 +197,57 @@ export async function resolveGoogleClient(): Promise<GoogleOAuthClient | null> {
 export function __setDiscoverClientForTest(fn: (() => Promise<GoogleOAuthClient | null>) | null): void {
   discoverClient = fn ?? discoverGoogleOAuthClient
   cachedClient = undefined
+  refreshedTokens.clear()
 }
 
-export async function refreshAccessToken(refreshToken: string | null | undefined): Promise<string | null> {
+export type RefreshFailure = 'no-refresh-token' | 'no-client' | 'rejected' | 'unsupported-client' | 'network'
+
+export type RefreshResult =
+  | { ok: true; accessToken: string; expiresAtMs: number | null }
+  | { ok: false; reason: RefreshFailure }
+
+// Access tokens minted by a refresh live only in this process, keyed by a hash
+// of the refresh token. Google refresh tokens for installed-app clients are not
+// rotated by a refresh, and nothing here is written back to the tool's own
+// credential file, so the official client's stored sign-in stays valid. The
+// cache keeps a long-running daemon from asking Google for a new access token
+// on every poll.
+const refreshedTokens = new Map<string, { accessToken: string; expiresAtMs: number }>()
+const REFRESH_SKEW_MS = 60_000
+const DEFAULT_ACCESS_TOKEN_LIFETIME_MS = 55 * 60_000
+
+function refreshKey(refreshToken: string): string {
+  return createHash('sha256').update(refreshToken).digest('hex')
+}
+
+export function cachedRefreshedAccessToken(refreshToken: string | null | undefined, now = Date.now()): string | null {
   if (!refreshToken) return null
+  const key = refreshKey(refreshToken)
+  const hit = refreshedTokens.get(key)
+  if (!hit) return null
+  if (hit.expiresAtMs - REFRESH_SKEW_MS <= now) {
+    refreshedTokens.delete(key)
+    return null
+  }
+  return hit.accessToken
+}
+
+export function forgetRefreshedAccessToken(refreshToken: string | null | undefined): void {
+  if (refreshToken) refreshedTokens.delete(refreshKey(refreshToken))
+}
+
+/** Google's shutdown of consumer Gemini CLI sign-in (June 2026) answers with these markers. */
+export function isConsumerShutdownSignal(text: string): boolean {
+  const normalized = text.toLowerCase()
+  if (normalized.includes('unsupported_client') || normalized.includes('ineligibletiererror')) return true
+  if (normalized.includes('no longer supported') && normalized.includes('gemini code assist')) return true
+  return normalized.includes('migrate') && normalized.includes('antigravity') && normalized.includes('gemini')
+}
+
+export async function refreshAccessTokenDetailed(refreshToken: string | null | undefined): Promise<RefreshResult> {
+  if (!refreshToken) return { ok: false, reason: 'no-refresh-token' }
   const client = await resolveGoogleClient()
-  if (!client) return null
+  if (!client) return { ok: false, reason: 'no-client' }
   const body = new URLSearchParams({
     client_id: client.clientId,
     client_secret: client.clientSecret,
@@ -264,10 +261,25 @@ export async function refreshAccessToken(refreshToken: string | null | undefined
       body,
       signal: AbortSignal.timeout(15000),
     })
-    if (!res.ok) return null
-    const json = await readJson<{ access_token?: string }>(res)
-    return typeof json?.access_token === 'string' && json.access_token.trim() ? json.access_token.trim() : null
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      return { ok: false, reason: isConsumerShutdownSignal(text) ? 'unsupported-client' : 'rejected' }
+    }
+    const json = await readJson<{ access_token?: string; expires_in?: number }>(res)
+    const accessToken = typeof json?.access_token === 'string' ? json.access_token.trim() : ''
+    if (!accessToken) return { ok: false, reason: 'rejected' }
+    const lifetimeMs = typeof json?.expires_in === 'number' && Number.isFinite(json.expires_in) && json.expires_in > 0
+      ? json.expires_in * 1000
+      : DEFAULT_ACCESS_TOKEN_LIFETIME_MS
+    const expiresAtMs = Date.now() + lifetimeMs
+    refreshedTokens.set(refreshKey(refreshToken), { accessToken, expiresAtMs })
+    return { ok: true, accessToken, expiresAtMs }
   } catch {
-    return null
+    return { ok: false, reason: 'network' }
   }
+}
+
+export async function refreshAccessToken(refreshToken: string | null | undefined): Promise<string | null> {
+  const result = await refreshAccessTokenDetailed(refreshToken)
+  return result.ok ? result.accessToken : null
 }

@@ -1,157 +1,286 @@
-import { access } from 'node:fs/promises'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
-import { envDir } from '../../config'
-import { readJson } from '../../http'
 import type { Account, BillingResult, Metric } from '../types'
 import { identityFields } from '../_shared/identity'
-import { decodeBase64UrlJson } from '../_shared/jwt'
 import { dollars, finite, numberValue, percentMetric } from '../_shared/metric'
 import { msToIso, timestampMs } from '../_shared/time'
 import { cursorActivity } from './activity'
+import { dashboardRpc, isAuthFailure } from './api'
+import {
+  cursorStateDb,
+  detectCursor,
+  expiredMessage,
+  jwtClaims,
+  readStateValue,
+  resolveCursorCredential,
+} from './auth'
 import { cursorModelSpend } from './composer'
-import { runSqlite, sqliteStatusMessage, type SqliteStatus } from './sqlite'
 
-const BASE = 'https://api2.cursor.sh/aiserver.v1.DashboardService'
-const USAGE_URL = `${BASE}/GetCurrentPeriodUsage`
-const PLAN_URL = `${BASE}/GetPlanInfo`
-const CREDITS_URL = `${BASE}/GetCreditGrantsBalance`
-const STRIPE_URL = 'https://cursor.com/api/auth/stripe'
+export { cursorStateDb, detectCursor }
 
-interface PlanUsage {
+/** GetCurrentPeriodUsageResponse (aiserver.v1, Connect JSON; int64 fields arrive as strings). */
+export interface PlanUsage {
+  totalSpend?: number
+  includedSpend?: number
+  bonusSpend?: number
   remaining?: number
   limit?: number
-  totalSpend?: number
+  autoSpend?: number
+  apiSpend?: number
+  autoLimit?: number
+  apiLimit?: number
   totalPercentUsed?: number
   autoPercentUsed?: number
   apiPercentUsed?: number
 }
-interface SpendLimitUsage {
+export interface SpendLimitUsage {
   limitType?: string
+  totalSpend?: number
   individualLimit?: number
   individualRemaining?: number
   individualUsed?: number
   pooledLimit?: number
   pooledRemaining?: number
   pooledUsed?: number
-  totalSpend?: number
+  /** Enterprise/team-member personal cap (cents). */
+  overallLimit?: number
+  overallUsed?: number
+  overallRemaining?: number
 }
-interface UsageResponse {
-  billingCycleStart?: string
-  billingCycleEnd?: string
+export interface UsageResponse {
+  billingCycleStart?: string | number
+  billingCycleEnd?: string | number
   planUsage?: PlanUsage
   spendLimitUsage?: SpendLimitUsage
   enabled?: boolean
+  displayMessage?: string
 }
-
-interface CreditGrantsResponse {
+export interface PlanInfoResponse {
+  planInfo?: { planName?: string; includedAmountCents?: number; price?: string; billingCycleEnd?: string | number }
+}
+/** GetHardLimitResponse: `hardLimit` is whole dollars; 2147483647 means unlimited. */
+export interface HardLimitResponse {
+  hardLimit?: number
+  noUsageBasedAllowed?: boolean
+  onDemandSpendDisabledByOrganization?: boolean
+}
+export interface CreditGrantsResponse {
   hasCreditGrants?: boolean
-  totalCents?: number
-  usedCents?: number
+  creditBalanceCents?: string | number
+  totalCents?: string | number
+  usedCents?: string | number
+}
+/** GetSandUsageStatusResponse: Grok Bot / unified weekly allowance. */
+export interface SandUsageResponse {
+  currentPeriodStart?: string
+  nextResetTimestampUtc?: string
+  usagePercent?: number
+  includedLimitZero?: boolean
+  hasAvailableUsage?: boolean
+  hasNonZeroIncludedLimit?: boolean
+  sandTrialExpiresAt?: string
+  /** X Subscription accounts share this weekly pool across Cursor and Grok products. */
+  isUnified?: boolean
 }
 
-export function cursorStateDb(homeDir?: string): string {
-  const base = homeDir ?? homedir()
-  const tail = ['Cursor', 'User', 'globalStorage', 'state.vscdb']
-  if (process.platform === 'darwin') {
-    return join(base, 'Library', 'Application Support', ...tail)
+export interface CursorBillingInputs {
+  usage: UsageResponse
+  planInfo?: PlanInfoResponse | null
+  hardLimit?: HardLimitResponse | null
+  credits?: CreditGrantsResponse | null
+  sand?: SandUsageResponse | null
+  membership?: string | null
+  now?: number
+}
+
+const UNLIMITED_HARD_LIMIT = 2147483647
+const WEEK_MS = 7 * 86_400_000
+
+const PLAN_NAMES: Record<string, string> = {
+  enterprise: 'Enterprise',
+  express: 'Start',
+  free: 'Free',
+  free_trial: 'Pro Trial',
+  hobby: 'Hobby',
+  pro: 'Pro',
+  pro_student: 'Pro',
+  pro_plus: 'Pro+',
+  team: 'Team',
+  ultra: 'Ultra',
+}
+
+export function formatMembership(type: string | null | undefined): string | null {
+  const raw = type?.trim()
+  if (!raw) return null
+  const known = PLAN_NAMES[raw.toLowerCase()]
+  if (known) return known
+  return raw.replace(/^unified_/i, '').split(/[_\s]+/).filter(Boolean)
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') || raw
+}
+
+const positive = (v: unknown): number | undefined => {
+  const n = numberValue(v)
+  return n !== undefined && n > 0 ? n : undefined
+}
+
+function dollarsMetric(label: string, usedCents: number, limitCents: number | null, extra: Partial<Metric> = {}): Metric {
+  return {
+    label,
+    used: dollars(Math.max(0, usedCents)),
+    limit: limitCents === null ? null : dollars(limitCents),
+    format: { kind: 'dollars' },
+    ...extra,
   }
-  if (process.platform === 'win32') {
-    const roaming = homeDir ? join(homeDir, 'AppData', 'Roaming') : (envDir('APPDATA') ?? join(base, 'AppData', 'Roaming'))
-    return join(roaming, ...tail)
+}
+
+/** Grok Bot included or unexpired-trial allowance; a trial expiry is not a recurring reset. */
+export function sandWindow(sand: SandUsageResponse | null | undefined, now: number): { usedPct: number; resetsAtMs: number | null } | null {
+  if (!sand) return null
+  const usedPct = numberValue(sand.usagePercent)
+  if (usedPct === undefined) return null
+  const hasLimit = typeof sand.includedLimitZero === 'boolean' ? !sand.includedLimitZero : sand.hasNonZeroIncludedLimit
+  const trialEnd = timestampMs(sand.sandTrialExpiresAt)
+  const hasTrial = hasLimit !== true && trialEnd !== null && trialEnd > now
+  if (hasLimit !== true && !hasTrial) return null
+  const reset = hasTrial ? null : timestampMs(sand.nextResetTimestampUtc)
+  return { usedPct, resetsAtMs: reset !== null && reset > now ? reset : null }
+}
+
+type OnDemand =
+  | { kind: 'fixed'; limitCents: number }
+  | { kind: 'pooled'; usedCents: number; limitCents: number }
+  | { kind: 'unlimited' | 'disabled' | 'unavailable' }
+
+/** Mirrors cursor-agent's `/usage` on-demand resolution (src/usage/usage-data.ts). */
+export function resolveOnDemand(su: SpendLimitUsage, hard: HardLimitResponse | null | undefined): OnDemand {
+  const individualLimit = numberValue(su.individualLimit)
+  const individual: OnDemand | undefined = individualLimit === undefined
+    ? undefined
+    : individualLimit > 0 ? { kind: 'fixed', limitCents: individualLimit } : { kind: 'disabled' }
+  const hardLimit = numberValue(hard?.hardLimit)
+  const blocked = hard?.noUsageBasedAllowed === true || hard?.onDemandSpendDisabledByOrganization === true
+  if (String(su.limitType ?? '').toLowerCase() === 'team') {
+    if (individual) return individual
+    const pooledLimit = numberValue(su.pooledLimit) ?? 0
+    if (pooledLimit > 0) {
+      const pooledUsed = numberValue(su.pooledUsed)
+        ?? (numberValue(su.pooledRemaining) !== undefined ? pooledLimit - numberValue(su.pooledRemaining)! : 0)
+      return { kind: 'pooled', usedCents: pooledUsed, limitCents: pooledLimit }
+    }
+    if (hard) return blocked || (hardLimit ?? 0) <= 0 ? { kind: 'disabled' } : { kind: 'unlimited' }
+    return { kind: 'unavailable' }
   }
-  const cfg = homeDir ? join(homeDir, '.config') : (envDir('XDG_CONFIG_HOME') ?? join(base, '.config'))
-  return join(cfg, ...tail)
+  if (!hard) return individual ?? { kind: 'unavailable' }
+  if (blocked) return { kind: 'disabled' }
+  if (hardLimit !== undefined && hardLimit >= UNLIMITED_HARD_LIMIT) return { kind: 'unlimited' }
+  if (hardLimit !== undefined && hardLimit > 0) return { kind: 'fixed', limitCents: hardLimit * 100 }
+  return { kind: 'disabled' }
 }
 
-export async function detectCursor(homeDir?: string): Promise<boolean> {
-  try { await access(cursorStateDb(homeDir)); return true } catch { return false }
+function onDemandMetric(su: SpendLimitUsage, hard: HardLimitResponse | null | undefined): Metric | null {
+  const state = resolveOnDemand(su, hard)
+  if (state.kind === 'pooled') return dollarsMetric('On-demand', state.usedCents, state.limitCents)
+  const individualUsed = numberValue(su.individualUsed)
+  const usedCents = individualUsed
+    ?? (numberValue(su.individualLimit) !== undefined && numberValue(su.individualRemaining) !== undefined
+      ? numberValue(su.individualLimit)! - numberValue(su.individualRemaining)!
+      : numberValue(su.totalSpend) ?? 0)
+  if (state.kind === 'fixed') return dollarsMetric('On-demand', usedCents, state.limitCents)
+  return usedCents > 0 ? dollarsMetric('On-demand', usedCents, null) : null
 }
 
-async function readState(db: string, key: string): Promise<{ value: string | null; status: SqliteStatus }> {
-  const r = await runSqlite(db, 'SELECT value FROM ItemTable WHERE key=? LIMIT 1;', [key])
-  const raw = r.status === 'ok' ? r.rows[0]?.value : undefined
-  return { value: typeof raw === 'string' && raw.trim() ? raw.trim() : null, status: r.status }
+function creditsMetric(credits: CreditGrantsResponse | null | undefined): Metric | null {
+  if (!credits) return null
+  const total = credits.hasCreditGrants === true ? numberValue(credits.totalCents) ?? 0 : 0
+  const used = credits.hasCreditGrants === true ? numberValue(credits.usedCents) ?? 0 : 0
+  const grantRemaining = total > 0 ? Math.max(0, total - used) : 0
+  // creditBalanceCents may restate the grant remainder or carry prepaid top-ups;
+  // taking the larger never double-counts and never under-reports either one.
+  const balance = Math.max(0, numberValue(credits.creditBalanceCents) ?? 0)
+  const available = Math.max(grantRemaining, balance)
+  if (available <= 0) return null
+  return dollarsMetric('Credits', available, null)
 }
 
-function cleanStoredString(value: string | null): string | undefined {
-  if (!value) return undefined
-  try {
-    const parsed = JSON.parse(value)
-    if (typeof parsed === 'string' && parsed.trim()) return parsed.trim()
-  } catch {
+export function buildCursorBilling(input: CursorBillingInputs): Pick<BillingResult, 'plan' | 'metrics' | 'error'> {
+  const now = input.now ?? Date.now()
+  const { usage } = input
+  const info = input.planInfo?.planInfo
+  const planName = info?.planName?.trim() || formatMembership(input.membership)
+  const price = info?.price?.trim()
+  const plan = planName ? (price ? `${planName} · ${price}` : planName) : null
+
+  // An "untouched" cycle reports 0 (epoch); fall back to the plan's cycle end like cursor-agent.
+  const endMs = timestampMs(usage.billingCycleEnd) ?? timestampMs(info?.billingCycleEnd)
+  const resets = endMs === null ? null : msToIso(endMs)
+
+  const pu = usage.planUsage
+  const su = usage.spendLimitUsage
+  const metrics: Metric[] = []
+
+  const weekly = sandWindow(input.sand, now)
+  const unified = input.sand?.isUnified === true || /^unified_/i.test(input.membership ?? '')
+  // Unified (X Subscription) accounts draw on one shared weekly pool; the monthly
+  // Auto/API breakdown no longer applies to them (CodexBar does the same).
+  const sharedWeekly = unified && weekly !== null && weekly.resetsAtMs !== null && weekly.resetsAtMs - now <= WEEK_MS + 3_600_000
+
+  if (sharedWeekly) {
+    metrics.push({ ...percentMetric('Weekly', weekly!.usedPct, msToIso(weekly!.resetsAtMs!), true), key: 'cursor_weekly', role: 'weekly' })
+  } else if (pu) {
+    const limit = numberValue(pu.limit)
+    const remaining = numberValue(pu.remaining)
+    const included = numberValue(pu.includedSpend)
+    const total = numberValue(pu.totalSpend)
+    const fromRemaining = limit !== undefined && remaining !== undefined ? limit - remaining : undefined
+    const spentCents = total ?? included ?? fromRemaining
+    // Dashboard percentages include bonus usage; cursor-agent derives the fallback from includedSpend.
+    const basis = included ?? total ?? fromRemaining
+    const computed = limit !== undefined && limit > 0 && basis !== undefined ? (basis / limit) * 100 : undefined
+    const totalPercent = numberValue(pu.totalPercentUsed) ?? computed
+    const planLower = (planName ?? '').toLowerCase()
+    const isTeam = planLower === 'team' || String(su?.limitType ?? '').toLowerCase() === 'team' || (numberValue(su?.pooledLimit) ?? 0) > 0
+
+    if (isTeam && limit !== undefined && limit > 0 && spentCents !== undefined) {
+      metrics.push(dollarsMetric('Usage', spentCents, limit, { resetsAt: resets, primary: true }))
+    } else if (totalPercent !== undefined) {
+      metrics.push(percentMetric('Usage', totalPercent, resets, true))
+      if (limit !== undefined && limit > 0 && spentCents !== undefined) metrics.push(dollarsMetric('Spend', spentCents, limit))
+    }
+    const auto = numberValue(pu.autoPercentUsed)
+    if (auto !== undefined) metrics.push({ label: 'Auto', used: auto, limit: 100, format: { kind: 'percent' }, resetsAt: resets })
+    const api = numberValue(pu.apiPercentUsed)
+    if (api !== undefined) metrics.push({ label: 'API', used: api, limit: 100, format: { kind: 'percent' }, resetsAt: resets })
   }
-  const trimmed = value.trim().replace(/^"|"$/g, '')
-  return trimmed || undefined
-}
 
-function cursorSessionToken(accessToken: string): string | null {
-  const payload = accessToken.includes('.') ? decodeBase64UrlJson(accessToken.split('.')[1]) : null
-  const subject = typeof payload?.sub === 'string' ? payload.sub : null
-  if (!subject) return null
-  const parts = subject.split('|')
-  const userId = (parts.length > 1 ? parts[1] : parts[0]).trim()
-  return userId ? `${userId}%3A%3A${accessToken}` : null
-}
+  // Enterprise members get no planUsage block; their personal cap is the headline.
+  if (!metrics.some(m => m.primary) && su) {
+    const overallLimit = positive(su.overallLimit)
+    if (overallLimit !== undefined) {
+      const used = numberValue(su.overallUsed)
+        ?? (numberValue(su.overallRemaining) !== undefined ? overallLimit - numberValue(su.overallRemaining)! : 0)
+      metrics.unshift(dollarsMetric('Usage', used, overallLimit, { resetsAt: resets, primary: true }))
+    }
+  }
 
-async function connectPost(url: string, token: string): Promise<any | null> {
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'User-Agent': 'tokmon',
-      },
-      body: '{}',
-      signal: AbortSignal.timeout(10000),
+  if (weekly && !sharedWeekly) {
+    metrics.push({
+      ...percentMetric('Grok Bot', weekly.usedPct, weekly.resetsAtMs === null ? null : msToIso(weekly.resetsAtMs)),
+      key: 'cursor_grok_bot',
+      role: 'other',
     })
-    if (!res.ok) return { __status: res.status }
-    return await readJson(res)
-  } catch {
-    return null
   }
-}
 
-async function connectGetWithSession(url: string, token: string): Promise<any | null> {
-  const session = cursorSessionToken(token)
-  if (!session) return null
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'Cookie': `WorkosCursorSessionToken=${session}`,
-        'User-Agent': 'tokmon',
-      },
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!res.ok) return { __status: res.status }
-    return await readJson(res)
-  } catch {
-    return null
+  if (su) {
+    const od = onDemandMetric(su, input.hardLimit)
+    if (od) metrics.push(od)
   }
-}
 
-function onDemandSpendCents(su: SpendLimitUsage, limit: number, remaining: number): number {
-  for (const raw of [su.individualUsed, su.pooledUsed, su.totalSpend]) {
-    const n = numberValue(raw)
-    if (n !== undefined && n > 0) return n
+  // Credits render after the plan metrics so the primary 'Usage' metric stays the headline.
+  const credits = creditsMetric(input.credits)
+  if (credits) metrics.push(credits)
+
+  if (metrics.length === 0) {
+    return { plan, metrics: [], error: usage.enabled === false ? 'No active subscription' : 'No usage data' }
   }
-  const inferred = Math.max(0, limit - remaining)
-  if (inferred > 0) return inferred
-  return numberValue(su.individualUsed) ?? numberValue(su.pooledUsed) ?? numberValue(su.totalSpend) ?? 0
-}
-
-function appendCredits(metrics: Metric[], creditGrants: CreditGrantsResponse | null, stripe: any): void {
-  const stripeBalance = numberValue(stripe?.customerBalance)
-  const stripeBalanceCents = stripeBalance !== undefined && stripeBalance < 0 ? Math.abs(stripeBalance) : 0
-  const hasGrants = creditGrants?.hasCreditGrants === true
-  const grantTotal = hasGrants ? numberValue(creditGrants?.totalCents) ?? 0 : 0
-  const grantUsed = hasGrants ? numberValue(creditGrants?.usedCents) ?? 0 : 0
-  const hasValidGrants = hasGrants && grantTotal > 0
-  const total = (hasValidGrants ? grantTotal : 0) + stripeBalanceCents
-  if (total <= 0) return
-  metrics.push({ label: 'Credits', used: dollars(Math.max(0, total - (hasValidGrants ? grantUsed : 0))), limit: null, format: { kind: 'dollars' } })
+  return { plan, metrics, error: null }
 }
 
 export async function cursorBilling(account: Account, tz: string): Promise<BillingResult> {
@@ -177,114 +306,40 @@ export async function cursorBilling(account: Account, tz: string): Promise<Billi
 
 async function cursorBillingCore(account: Account): Promise<BillingResult> {
   const db = cursorStateDb(account.homeDir)
-  const [tokenRes, membershipRes, emailRes, nameRes] = await Promise.all([
-    readState(db, 'cursorAuth/accessToken'),
-    readState(db, 'cursorAuth/stripeMembershipType'),
-    readState(db, 'cursorAuth/cachedEmail'),
-    readState(db, 'cursorAuth/cachedName'),
+  const [cred, membershipRes, emailRes, nameRes] = await Promise.all([
+    resolveCursorCredential(account.homeDir),
+    readStateValue(db, 'cursorAuth/stripeMembershipType'),
+    readStateValue(db, 'cursorAuth/cachedEmail'),
+    readStateValue(db, 'cursorAuth/cachedName'),
   ])
-  const token = cleanStoredString(tokenRes.value)
-  const membership = membershipRes.value
-  const email = cleanStoredString(emailRes.value)
-  const displayName = cleanStoredString(nameRes.value)
-  const planFallback = membership ? membership.charAt(0).toUpperCase() + membership.slice(1) : null
+  const membership = membershipRes.value ?? null
+  const planFallback = formatMembership(membership)
+  const tokenEmail = cred.kind === 'ok' ? jwtClaims(cred.credential.token).email ?? undefined : undefined
+  const identity = identityFields({ email: emailRes.value ?? tokenEmail, displayName: nameRes.value })
 
-  if (!token) {
-    const error = tokenRes.status === 'ok' ? 'Not signed in — open Cursor' : sqliteStatusMessage(tokenRes.status)
-    return { plan: planFallback, metrics: [], error, ...identityFields({ email, displayName }) }
-  }
+  if (cred.kind !== 'ok') return { plan: planFallback, metrics: [], error: cred.message, ...identity }
+  const { token, source } = cred.credential
 
-  const [usage, planInfo, creditGrants, stripe] = await Promise.all([
-    connectPost(USAGE_URL, token) as Promise<UsageResponse & { __status?: number } | null>,
-    connectPost(PLAN_URL, token),
-    connectPost(CREDITS_URL, token) as Promise<CreditGrantsResponse | null>,
-    connectGetWithSession(STRIPE_URL, token),
+  // The same trio cursor-agent's `/usage` reads, plus credit grants and the Grok Bot
+  // weekly allowance. All are read-only Get RPCs; optional ones never fail the poll.
+  const [usage, planInfo, hardLimit, credits, sand] = await Promise.all([
+    dashboardRpc<UsageResponse>('GetCurrentPeriodUsage', token),
+    dashboardRpc<PlanInfoResponse>('GetPlanInfo', token),
+    dashboardRpc<HardLimitResponse>('GetHardLimit', token),
+    dashboardRpc<CreditGrantsResponse>('GetCreditGrantsBalance', token),
+    dashboardRpc<SandUsageResponse>('GetSandUsageStatus', token, {}, 5_000),
   ])
-  if (!usage || usage.__status) {
-    const expired = usage?.__status === 401 || usage?.__status === 403
-    return { plan: planFallback, metrics: [], error: expired ? 'Token expired — re-open Cursor' : 'Cursor API error', ...identityFields({ email, displayName }) }
+  if (!usage.ok) {
+    const error = isAuthFailure(usage.status) ? expiredMessage(source) : 'Cursor API error'
+    return { plan: planFallback, metrics: [], error, ...identity }
   }
-
-  const planName = planInfo?.planInfo?.planName ?? planFallback
-  const price = planInfo?.planInfo?.price
-  const plan = planName ? (price ? `${planName} · ${price}` : planName) : null
-
-  const pu = usage.planUsage ?? {}
-  const metrics: Metric[] = []
-  const rawEnd = usage.billingCycleEnd
-  const endMs = timestampMs(rawEnd)
-  const iso = endMs === null ? null : msToIso(endMs)
-  const resets = iso
-
-  const limit = numberValue(pu.limit)
-  const planUsedCents = numberValue(pu.totalSpend)
-    ?? (limit !== undefined && numberValue(pu.remaining) !== undefined ? limit - numberValue(pu.remaining)! : undefined)
-  const computedPercent = limit !== undefined && limit > 0 && planUsedCents !== undefined ? (planUsedCents / limit) * 100 : undefined
-  const totalPercentUsed = numberValue(pu.totalPercentUsed) ?? computedPercent
-  const su = usage.spendLimitUsage
-  const planLower = typeof planName === 'string' ? planName.trim().toLowerCase() : ''
-  const pooledLimit = numberValue(su?.pooledLimit) ?? 0
-  const isTeamAccount = planLower === 'team' || String(su?.limitType ?? '').toLowerCase() === 'team' || pooledLimit > 0
-
-  if (isTeamAccount && limit !== undefined && planUsedCents !== undefined) {
-    metrics.push({
-      label: 'Usage',
-      used: dollars(Math.max(0, planUsedCents)),
-      limit: dollars(limit),
-      format: { kind: 'dollars' },
-      resetsAt: resets,
-      primary: true,
-    })
-  } else if (totalPercentUsed !== undefined) {
-    metrics.push(percentMetric('Usage', totalPercentUsed, resets, true))
-    if (limit !== undefined && planUsedCents !== undefined) {
-      metrics.push({
-        label: 'Spend',
-        used: dollars(Math.max(0, planUsedCents)),
-        limit: dollars(limit),
-        format: { kind: 'dollars' },
-      })
-    }
-  }
-
-  const autoPercentUsed = numberValue(pu.autoPercentUsed)
-  if (autoPercentUsed !== undefined) {
-    metrics.push({ label: 'Auto', used: autoPercentUsed, limit: 100, format: { kind: 'percent' } })
-  }
-  const apiPercentUsed = numberValue(pu.apiPercentUsed)
-  if (apiPercentUsed !== undefined) {
-    metrics.push({ label: 'API', used: apiPercentUsed, limit: 100, format: { kind: 'percent' } })
-  }
-
-  if (su) {
-    const pair = numberValue(su.individualLimit) !== undefined && numberValue(su.individualRemaining) !== undefined
-      ? { limit: numberValue(su.individualLimit)!, remaining: numberValue(su.individualRemaining)! }
-      : numberValue(su.pooledLimit) !== undefined && numberValue(su.pooledRemaining) !== undefined
-        ? { limit: numberValue(su.pooledLimit)!, remaining: numberValue(su.pooledRemaining)! }
-        : null
-    const spent = onDemandSpendCents(su, pair?.limit ?? 0, pair?.remaining ?? 0)
-    if (pair && pair.limit > 0) {
-      metrics.push({
-        label: 'On-demand',
-        used: dollars(spent),
-        limit: dollars(pair.limit),
-        format: { kind: 'dollars' },
-      })
-    } else if (spent > 0) {
-      metrics.push({
-        label: 'On-demand',
-        used: dollars(spent),
-        limit: null,
-        format: { kind: 'dollars' },
-      })
-    }
-  }
-
-  // Credits render after the plan metrics so the primary 'Usage' metric stays the headline.
-  appendCredits(metrics, creditGrants, stripe)
-
-  if (metrics.length === 0) {
-    return { plan, metrics: [], error: usage.enabled === false ? 'No active subscription' : 'No usage data', ...identityFields({ email, displayName }) }
-  }
-  return { plan, metrics, error: null, ...identityFields({ email, displayName }) }
+  const built = buildCursorBilling({
+    usage: usage.data,
+    planInfo: planInfo.ok ? planInfo.data : null,
+    hardLimit: hardLimit.ok ? hardLimit.data : null,
+    credits: credits.ok ? credits.data : null,
+    sand: sand.ok ? sand.data : null,
+    membership,
+  })
+  return { ...built, plan: built.plan ?? planFallback, ...identity }
 }

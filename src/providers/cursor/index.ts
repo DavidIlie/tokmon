@@ -1,6 +1,7 @@
 import { PROVIDER_META } from '../../config-schema'
 import type { Provider } from '../types'
-import { detectCursor, cursorBilling } from './billing'
+import { cursorBilling } from './billing'
+import { detectCursor } from './auth'
 import { cursorDashboard, cursorTableFull } from './usage'
 
 export const cursorProvider: Provider = {

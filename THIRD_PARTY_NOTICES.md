@@ -60,3 +60,30 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Tokmon's provider readers port logic (re-implemented in TypeScript, not copied
+verbatim) from the following MIT-licensed projects:
+
+- [T3 Code](https://github.com/pingdotgg/t3code), Copyright (c) 2026 T3 Tools
+  Inc. (license text above): the Antigravity conversation-store decoder, model
+  table and `agy usage --json` handling; Claude transcript merge rules and
+  spend precedence; Codex request-ledger billing, fork suppression and
+  rate-limit window classification; Cursor usage-event pagination and account
+  scopes; Grok `turn_completed` parsing and long-context tiering; opencode fork
+  dedupe and OpenCode Go quota handling; pi entry types and fork dedupe.
+- [CodexBar](https://github.com/steipete/CodexBar), Copyright (c) 2026 Peter
+  Steinberger: Antigravity quota-summary parsing and agy install paths; Claude
+  config paths, scoped limits and reset-grant rules; Codex `wham/usage` field
+  precedence and app-server invocation; Cursor credential decoding and weekly
+  allowance rules; Copilot quota-snapshot rules; Gemini tier resolution and
+  consumer-tier shutdown detection; Grok billing payload and ACP client contract.
+- [ccusage](https://github.com/ryoppippi/ccusage), Copyright (c) 2025 ryoppippi:
+  Claude progress-line unwrapping and dedupe; Copilot CLI session-state
+  accounting; Grok session discovery and SKU normalization; opencode data-root
+  and compaction rules; selected model prices from its models.dev snapshot.
+
+Gemini session handling follows the record layout of
+[Gemini CLI](https://github.com/google-gemini/gemini-cli) (Apache-2.0); no code
+was copied from it.

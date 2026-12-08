@@ -1,79 +1,81 @@
-import { access, readFile, readdir } from 'node:fs/promises'
+import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { envDir } from '../../config'
 import { readJson } from '../../http'
 import type { Account, BillingResult, Metric } from '../types'
-import { readMacKeychainRaw, unwrapGoKeyringBase64 } from '../_shared/keychain'
 import { numberValue, percentMetric } from '../_shared/metric'
-const USAGE_URL = 'https://api.github.com/copilot_internal/user'
-const GH_KEYCHAIN_SERVICE = 'gh:github.com'
+import { epochMilliseconds } from '../_shared/time'
+import {
+  copilotApiOrigin,
+  copilotGithubHost,
+  copilotHome,
+  githubCopilotConfigDir,
+  tokenCandidates,
+  vscodeUserDir,
+  type TokenSource,
+} from './auth'
 
-interface TokenSource {
-  token: string
-  source: string
-}
+export { ghHostsPath } from './auth'
+
+// Read-only entitlement endpoint that VS Code Copilot Chat, Copilot CLI and the
+// editor plugins call to render their own quota UI. Copilot CLI ≥ 1.0 validates
+// the response with the schema mirrored by CopilotUsage/QuotaSnapshot below.
+const USAGE_PATH = '/copilot_internal/user'
+// GitHub accepts any User-Agent here (checked live 2026-12-08), so Tokmon
+// identifies itself rather than borrowing an editor's.
+const USER_AGENT = 'tokmon'
+// Same REST API version VS Code Copilot Chat pins for CopilotUserInfo.
+const API_VERSION = '2025-04-01'
+/** A stale credential falls through to the next source; cap the round trips. */
+const MAX_TOKEN_ATTEMPTS = 3
+/** Anything before this is GitHub's "unset" epoch (quota_reset_at: 0). */
+const MIN_PLAUSIBLE_RESET_MS = Date.UTC(2020, 0, 1)
 
 interface QuotaSnapshot {
-  percent_remaining?: number
-  remaining?: number
-  entitlement?: number
-  unlimited?: boolean
-  overage_permitted?: boolean
-  overage_count?: number
-}
-
-interface CopilotUsage {
-  copilot_plan?: string
-  quota_reset_date?: string
-  quota_snapshots?: {
-    premium_interactions?: QuotaSnapshot
-    chat?: QuotaSnapshot
-    completions?: QuotaSnapshot
-  }
-  limited_user_reset_date?: string
-  limited_user_quotas?: {
-    chat?: number
-    completions?: number
-  }
-  monthly_quotas?: {
-    chat?: number
-    completions?: number
-  }
+  entitlement?: number | string
+  remaining?: number | string
+  quota_remaining?: number | string
+  percent_remaining?: number | string
+  unlimited?: boolean | number | string
+  overage_permitted?: boolean | number | string
+  overage_count?: number | string
+  /** Token-based billing: AI credits (or units of this quota) consumed this cycle. */
+  credits_used?: number | string
+  has_quota?: boolean
+  quota_id?: string
+  /** Epoch seconds; 0 when GitHub has not set a per-bucket reset. */
+  quota_reset_at?: number | string
   token_based_billing?: boolean
+  timestamp_utc?: string
 }
 
-function ghConfigDir(homeDir?: string): string {
-  if (!homeDir) {
-    const explicit = process.env.GH_CONFIG_DIR
-    if (explicit && explicit.trim()) return explicit.trim()
-    if (process.platform === 'win32') {
-      return join(envDir('APPDATA') ?? join(homedir(), 'AppData', 'Roaming'), 'GitHub CLI')
-    }
-    const xdg = envDir('XDG_CONFIG_HOME')
-    return xdg ? join(xdg, 'gh') : join(homedir(), '.config', 'gh')
-  }
-  return process.platform === 'win32'
-    ? join(homeDir, 'AppData', 'Roaming', 'GitHub CLI')
-    : join(homeDir, '.config', 'gh')
-}
-
-export function ghHostsPath(homeDir?: string): string {
-  return join(ghConfigDir(homeDir), 'hosts.yml')
+export interface CopilotUsage {
+  copilot_plan?: string
+  access_type_sku?: string
+  quota_reset_date?: string
+  quota_reset_date_utc?: string
+  quota_snapshots?: Record<string, QuotaSnapshot | null | undefined>
+  limited_user_reset_date?: string
+  limited_user_quotas?: Record<string, number | string | undefined>
+  monthly_quotas?: Record<string, number | string | undefined>
+  token_based_billing?: boolean
+  can_signup_for_limited?: boolean
 }
 
 export function copilotStateDirs(homeDir?: string): string[] {
   const home = homeDir ?? homedir()
   const candidates = [
-    join(home, '.config', 'github-copilot'),
-    join(home, '.copilot'),
+    githubCopilotConfigDir(homeDir),
+    copilotHome(homeDir),
     join(vscodeUserDir(homeDir), 'globalStorage', 'github.copilot'),
     join(vscodeUserDir(homeDir), 'globalStorage', 'github.copilot-chat'),
   ]
+  if (!homeDir) candidates.push(join(home, '.config', 'github-copilot'), join(home, '.copilot'))
   if (process.platform === 'win32') {
     candidates.push(join(envDir('LOCALAPPDATA') ?? join(home, 'AppData', 'Local'), 'github-copilot'))
   }
-  return candidates
+  return [...new Set(candidates)]
 }
 
 // gh being installed (or even authenticated) only means "GitHub user" — require
@@ -85,124 +87,21 @@ export async function detectCopilot(homeDir?: string): Promise<boolean> {
   return false
 }
 
-function unquoteYamlValue(value: string): string {
-  const trimmed = value.trim()
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
-}
-
-function tokenFromHostsYaml(raw: string): string | null {
-  const lines = raw.split(/\r?\n/)
-  let inGithub = false
-  let githubIndent = -1
-
-  for (const line of lines) {
-    const match = line.match(/^(\s*)([^:#][^:]*):\s*(.*)$/)
-    if (!match) continue
-
-    const indent = match[1].length
-    const key = match[2].trim()
-    const value = match[3].trim()
-
-    if (indent === 0) {
-      inGithub = key === 'github.com'
-      githubIndent = inGithub ? indent : -1
-      continue
-    }
-
-    if (inGithub && indent > githubIndent && key === 'oauth_token' && value) {
-      return unquoteYamlValue(value)
-    }
-  }
-
-  return null
-}
-
-async function loadTokenFromHosts(homeDir?: string): Promise<TokenSource | null> {
-  try {
-    const token = tokenFromHostsYaml(await readFile(ghHostsPath(homeDir), 'utf-8'))
-    return token ? { token, source: 'gh-hosts' } : null
-  } catch {
-    return null
-  }
-}
-
-async function readMacKeychainService(service: string): Promise<string | null> {
-  const raw = await readMacKeychainRaw(service)
-  return raw ? unwrapGoKeyringBase64(raw) : null
-}
-
-async function loadTokenFromGhKeychain(): Promise<TokenSource | null> {
-  const token = await readMacKeychainService(GH_KEYCHAIN_SERVICE)
-  return token ? { token, source: 'gh-keychain' } : null
-}
-
-function vscodeUserDir(homeDir?: string): string {
-  const home = homeDir ?? homedir()
-  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'Code', 'User')
-  if (process.platform === 'win32') return join(home, 'AppData', 'Roaming', 'Code', 'User')
-  return join(home, '.config', 'Code', 'User')
-}
-
-function tokenFromText(raw: string): string | null {
-  const patterns = [
-    /github\.com[^A-Za-z0-9_]+oauth_token[^A-Za-z0-9_]+([A-Za-z0-9_]{20,})/i,
-    /github\.com[^A-Za-z0-9_]+(gh[opusr]_[A-Za-z0-9_]{20,})/i,
-    /\b(gh[opusr]_[A-Za-z0-9_]{20,})\b/,
-  ]
-  for (const pattern of patterns) {
-    const token = raw.match(pattern)?.[1]
-    if (token) return token
-  }
-  return null
-}
-
-async function loadTokenFromVsCode(homeDir?: string): Promise<TokenSource | null> {
-  const userDir = vscodeUserDir(homeDir)
-  const candidates = [
-    join(userDir, 'globalStorage', 'github.copilot-chat', 'auth.json'),
-    join(userDir, 'globalStorage', 'github.copilot', 'auth.json'),
-    join(userDir, 'globalStorage', 'state.vscdb'),
-  ]
-
-  try {
-    for (const dirent of await readdir(join(userDir, 'globalStorage'), { withFileTypes: true })) {
-      if (dirent.isDirectory() && dirent.name.toLowerCase().includes('github')) {
-        candidates.push(join(userDir, 'globalStorage', dirent.name, 'auth.json'))
-      }
-    }
-  } catch {}
-
-  for (const path of candidates) {
-    try {
-      const token = tokenFromText(await readFile(path, 'utf-8'))
-      if (token) return { token, source: 'vscode' }
-    } catch {}
-  }
-
-  return null
-}
-
-async function loadToken(homeDir?: string): Promise<TokenSource | null> {
-  // The gh keychain item is a single machine-wide slot for the default GitHub
-  // login — never attribute it to a custom-home (alt) account.
-  return (
-    await loadTokenFromHosts(homeDir) ||
-    (homeDir ? null : await loadTokenFromGhKeychain()) ||
-    await loadTokenFromVsCode(homeDir)
-  )
-}
-
 function redactToken(token: string): string {
   return token.length <= 4 ? '****' : `****${token.slice(-4)}`
 }
 
 function resetDate(value: unknown): string | null {
   if (typeof value !== 'string' || !value.trim()) return null
-  const timestamp = Date.parse(value)
-  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null
+  const timestamp = Date.parse(value.trim())
+  return Number.isFinite(timestamp) && timestamp >= MIN_PLAUSIBLE_RESET_MS ? new Date(timestamp).toISOString() : null
+}
+
+function epochReset(value: unknown): string | null {
+  const n = numberValue(value)
+  if (n === undefined || n <= 0) return null
+  const ms = epochMilliseconds(n)
+  return ms >= MIN_PLAUSIBLE_RESET_MS && ms <= 8.64e15 ? new Date(ms).toISOString() : null
 }
 
 function boolValue(value: unknown): boolean | undefined {
@@ -216,106 +115,228 @@ function boolValue(value: unknown): boolean | undefined {
   return undefined
 }
 
-function snapshotPercentMetric(label: string, snapshot: QuotaSnapshot | undefined, reset: string | null, primary?: boolean): Metric | null {
-  if (!snapshot) return null
+function isUnlimited(snapshot: QuotaSnapshot): boolean {
+  return boolValue(snapshot.unlimited) === true || numberValue(snapshot.entitlement) === -1 || numberValue(snapshot.remaining) === -1
+}
+
+/** Percent of the bucket used, or undefined when GitHub gave no real window. */
+export function snapshotUsedPercent(snapshot: QuotaSnapshot | null | undefined): number | undefined {
+  if (!snapshot || isUnlimited(snapshot)) return undefined
   const entitlement = numberValue(snapshot.entitlement)
-  const remaining = numberValue(snapshot.remaining)
-  if (boolValue(snapshot.unlimited) === true || entitlement === -1 || remaining === -1 || entitlement === 0) return null
+  const remaining = numberValue(snapshot.remaining) ?? numberValue(snapshot.quota_remaining)
+  // Zero-entitlement buckets are placeholders (Free's premium bucket,
+  // pooled Business/Enterprise seats): GitHub may still say percent_remaining
+  // 100 there, which would read as a fake "0% used".
+  if (entitlement === 0) return undefined
   const percentRemaining = numberValue(snapshot.percent_remaining)
   const used = percentRemaining !== undefined
     ? 100 - percentRemaining
     : entitlement !== undefined && entitlement > 0 && remaining !== undefined
       ? 100 - (remaining / entitlement) * 100
       : undefined
-  if (used === undefined) return null
-  return percentMetric(label, used, reset, primary, { clamp: true })
+  return used === undefined ? undefined : Math.round(used * 100) / 100
 }
 
-function countMetric(label: string, remaining: unknown, total: unknown, reset: string | null): Metric | null {
+/**
+ * Token billing can keep a full legacy quota and zero credits while
+ * reporting overage — GitHub's numbers contradict each other, so show none.
+ * (Same guard as CodexBar's `hasContradictoryZeroUsage`.)
+ */
+function contradictoryZeroUsage(snapshot: QuotaSnapshot | null | undefined, tokenBased: boolean): boolean {
+  if (!tokenBased || !snapshot) return false
+  const entitlement = numberValue(snapshot.entitlement)
+  return (numberValue(snapshot.overage_count) ?? 0) > 0
+    && numberValue(snapshot.credits_used) === 0
+    && numberValue(snapshot.percent_remaining) === 100
+    && entitlement !== undefined && entitlement > 0
+    && numberValue(snapshot.remaining) === entitlement
+}
+
+function countMetric(key: string, label: string, remaining: unknown, total: unknown, reset: string | null): Metric | null {
   const remainingCount = numberValue(remaining)
   const totalCount = numberValue(total)
   if (remainingCount === undefined || totalCount === undefined || totalCount <= 0) return null
   return {
+    key,
+    role: 'other',
     label,
-    used: Math.max(0, totalCount - remainingCount),
+    used: Math.min(totalCount, Math.max(0, totalCount - remainingCount)),
     limit: totalCount,
     format: { kind: 'count' },
     resetsAt: reset,
   }
 }
 
-function overageMetric(snapshot: QuotaSnapshot | undefined): Metric | null {
+function overageMetric(snapshot: QuotaSnapshot | null | undefined, reset: string | null): Metric | null {
   if (!snapshot || boolValue(snapshot.overage_permitted) !== true) return null
   return {
+    key: 'overage',
+    role: 'unbounded',
     label: 'Extra',
     used: Math.max(0, numberValue(snapshot.overage_count) ?? 0),
     limit: null,
     format: { kind: 'count' },
+    resetsAt: reset,
   }
 }
 
-async function fetchUsage(token: string): Promise<{ data: CopilotUsage | null; status: number | null }> {
-  try {
-    const res = await fetch(USAGE_URL, {
-      headers: {
-        'Authorization': `token ${token}`,
-        'Accept': 'application/json',
-        // Checked 2026-11-09: https://github.com/microsoft/vscode-copilot-chat/blob/main/src/platform/authentication/node/copilotTokenManager.ts
-        // CopilotUserInfo uses 2025-04-01. @vscode/copilot-api 0.2.19 excludes this request
-        // from editor-header injection: https://www.npmjs.com/package/@vscode/copilot-api/v/0.2.19
-        // baseFetchFetcher.ts supplies the package-version UA; package.json is 0.44.0.
-        // https://github.com/microsoft/vscode-copilot-chat/blob/main/src/platform/networking/node/baseFetchFetcher.ts
-        'User-Agent': 'GitHubCopilotChat/0.44.0',
-        'X-GitHub-Api-Version': '2025-04-01',
-      },
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!res.ok) return { data: null, status: res.status }
-    return { data: await readJson<CopilotUsage>(res), status: res.status }
-  } catch {
-    return { data: null, status: null }
-  }
+function humanize(key: string): string {
+  const words = key.replace(/[_-]+/g, ' ').trim()
+  return words ? words[0].toUpperCase() + words.slice(1) : key
 }
 
-export async function copilotBilling(account: Account): Promise<BillingResult> {
-  const cred = await loadToken(account.homeDir)
-  if (!cred) return { plan: null, metrics: [], error: 'Not logged in — run gh auth login' }
-
-  const { data, status } = await fetchUsage(cred.token)
-  if (!data) {
-    if (status === 401 || status === 403) {
-      return { plan: null, metrics: [], error: `Token invalid (${redactToken(cred.token)}) — run gh auth login` }
-    }
-    if (status) return { plan: null, metrics: [], error: `Copilot API ${status}` }
-    return { plan: null, metrics: [], error: 'Network error' }
+/**
+ * GitHub reports `copilot_plan: individual` for Free, Pro and Pro+ alike; the
+ * SKU tells them apart (live Free account: `free_limited_copilot`).
+ */
+export function copilotPlanLabel(plan: unknown, sku: unknown): string | null {
+  const p = typeof plan === 'string' ? plan.trim().toLowerCase() : ''
+  const s = typeof sku === 'string' ? sku.trim().toLowerCase() : ''
+  // Students and maintainers get Pro at no cost under `free_educational*`-style
+  // SKUs, so only the "limited" SKU means Copilot Free.
+  if (s.startsWith('free_limited') || p === 'free') return 'Free'
+  if (p === 'individual' || p === 'pro' || p === 'individual_pro') {
+    if (s.includes('plus')) return 'Pro+'
+    if (/(^|_)max(_|$)/.test(s)) return 'Max'
+    return 'Pro'
   }
+  if (p === 'business') return 'Business'
+  if (p === 'enterprise') return 'Enterprise'
+  if (!p || p === 'unknown') return null
+  return humanize(p)
+}
 
-  const plan = typeof data.copilot_plan === 'string' && data.copilot_plan.trim() ? data.copilot_plan : null
+const KNOWN_BUCKETS = new Set(['premium_interactions', 'chat', 'completions'])
+
+export function copilotMetrics(data: CopilotUsage): { metrics: Metric[]; unavailable: boolean } {
+  const tokenBased = boolValue(data.token_based_billing) === true
+  const reset = resetDate(data.quota_reset_date_utc) ?? resetDate(data.quota_reset_date)
+  const snapshots = data.quota_snapshots ?? {}
+  const bucketReset = (snapshot: QuotaSnapshot | null | undefined) => epochReset(snapshot?.quota_reset_at) ?? reset
   const metrics: Metric[] = []
-  const quotaReset = resetDate(data.quota_reset_date)
-  const snapshots = data.quota_snapshots
 
-  const premium = snapshotPercentMetric('Credits', snapshots?.premium_interactions, quotaReset, true)
-  if (premium) metrics.push(premium)
-  const overage = overageMetric(snapshots?.premium_interactions)
+  const premiumSnapshot = snapshots.premium_interactions
+  const premiumContradictory = contradictoryZeroUsage(premiumSnapshot, tokenBased)
+  const premiumUsed = premiumContradictory ? undefined : snapshotUsedPercent(premiumSnapshot)
+  if (premiumUsed !== undefined) {
+    metrics.push({ ...percentMetric('Credits', premiumUsed, bucketReset(premiumSnapshot), true, { clamp: true }), key: 'premium', role: 'other' })
+  }
+  const overage = premiumContradictory ? null : overageMetric(premiumSnapshot, bucketReset(premiumSnapshot))
   if (overage) metrics.push(overage)
 
-  const chat = snapshotPercentMetric('Chat', snapshots?.chat, quotaReset)
-  if (chat) metrics.push(chat)
-  const completionsSnapshot = snapshotPercentMetric('Completions', snapshots?.completions, quotaReset)
-  if (completionsSnapshot) metrics.push(completionsSnapshot)
+  const chatUsed = snapshotUsedPercent(snapshots.chat)
+  if (chatUsed !== undefined) {
+    metrics.push({ ...percentMetric('Chat', chatUsed, bucketReset(snapshots.chat), premiumUsed === undefined, { clamp: true }), key: 'chat', role: 'other' })
+  }
+  const completionsUsed = snapshotUsedPercent(snapshots.completions)
+  if (completionsUsed !== undefined) {
+    metrics.push({ ...percentMetric('Completions', completionsUsed, bucketReset(snapshots.completions), undefined, { clamp: true }), key: 'completions', role: 'other' })
+  }
 
-  if (metrics.length === 0 && data.limited_user_quotas && data.monthly_quotas) {
-    const reset = resetDate(data.limited_user_reset_date)
-    const limitedChat = countMetric('Chat', data.limited_user_quotas.chat, data.monthly_quotas.chat, reset)
-    if (limitedChat) metrics.push(limitedChat)
+  // Future/renamed buckets: show them rather than nothing (CodexBar does the same).
+  for (const [name, snapshot] of Object.entries(snapshots)) {
+    if (KNOWN_BUCKETS.has(name)) continue
+    const used = snapshotUsedPercent(snapshot)
+    if (used === undefined) continue
+    metrics.push({ ...percentMetric(humanize(name), used, bucketReset(snapshot), metrics.every(m => !m.primary), { clamp: true }), key: name, role: 'other' })
+  }
 
-    const completions = countMetric('Completions', data.limited_user_quotas.completions, data.monthly_quotas.completions, reset)
+  // Older Free accounts: absolute counts in monthly_quotas/limited_user_quotas,
+  // where limited_user_quotas holds what is *left*.
+  if (!metrics.some(m => m.format.kind === 'percent') && data.limited_user_quotas && data.monthly_quotas) {
+    const limitedReset = resetDate(data.limited_user_reset_date) ?? reset
+    const chat = countMetric('chat', 'Chat', data.limited_user_quotas.chat, data.monthly_quotas.chat, limitedReset)
+    if (chat) metrics.push(chat)
+    const completions = countMetric('completions', 'Completions', data.limited_user_quotas.completions, data.monthly_quotas.completions, limitedReset)
     if (completions) metrics.push(completions)
   }
 
-  if (metrics.length === 0) {
-    return { plan, metrics: [], error: boolValue(data.token_based_billing) === true ? null : 'No usage data' }
+  // AI credits consumed this cycle. Pooled Business/Enterprise seats get no
+  // per-seat ceiling, so this counter is their only signal; Pro shows it next
+  // to the percentage once something has been spent.
+  const creditsUsed = premiumContradictory ? undefined : numberValue(premiumSnapshot?.credits_used)
+  if (creditsUsed !== undefined && creditsUsed >= 0 && premiumSnapshot?.has_quota !== false) {
+    const noWindow = premiumUsed === undefined
+    if (creditsUsed > 0 || (noWindow && (tokenBased || isUnlimited(premiumSnapshot!)))) {
+      metrics.push({
+        key: 'credits-used',
+        role: 'unbounded',
+        label: 'Credits used',
+        used: creditsUsed,
+        limit: null,
+        format: { kind: 'count' },
+        resetsAt: bucketReset(premiumSnapshot),
+      })
+    }
   }
-  return { plan, metrics, error: null }
+
+  return { metrics, unavailable: premiumContradictory }
+}
+
+type FetchOutcome =
+  | { kind: 'ok'; data: CopilotUsage }
+  | { kind: 'status'; status: number }
+  | { kind: 'network' }
+
+async function fetchUsage(origin: string, token: string): Promise<FetchOutcome> {
+  try {
+    const res = await fetch(`${origin}${USAGE_PATH}`, {
+      headers: {
+        'Authorization': `token ${token}`,
+        'Accept': 'application/json',
+        'User-Agent': USER_AGENT,
+        'X-GitHub-Api-Version': API_VERSION,
+      },
+      signal: AbortSignal.timeout(10000),
+    })
+    if (!res.ok) return { kind: 'status', status: res.status }
+    const data = await readJson<CopilotUsage>(res)
+    return data && typeof data === 'object' ? { kind: 'ok', data } : { kind: 'status', status: res.status }
+  } catch {
+    return { kind: 'network' }
+  }
+}
+
+const LOGIN_HINT = 'run gh auth login or copilot login'
+
+export async function copilotBilling(account: Account): Promise<BillingResult> {
+  const origin = copilotApiOrigin(copilotGithubHost(account.homeDir))
+  let rejected: TokenSource | null = null
+  let outcome: FetchOutcome | null = null
+  let attempts = 0
+  for await (const cred of tokenCandidates(account.homeDir)) {
+    if (attempts >= MAX_TOKEN_ATTEMPTS) break
+    attempts++
+    outcome = await fetchUsage(origin, cred.token)
+    if (outcome.kind === 'status' && (outcome.status === 401 || outcome.status === 403)) {
+      rejected ??= cred
+      continue
+    }
+    break
+  }
+
+  if (!outcome) return { plan: null, metrics: [], error: `Not logged in — ${LOGIN_HINT}` }
+  if (outcome.kind === 'network') return { plan: null, metrics: [], error: 'Network error' }
+  if (outcome.kind === 'status') {
+    if ((outcome.status === 401 || outcome.status === 403) && rejected) {
+      return { plan: null, metrics: [], error: `Token invalid (${redactToken(rejected.token)}) — ${LOGIN_HINT}` }
+    }
+    if (outcome.status === 404) return { plan: null, metrics: [], error: 'No Copilot access for this GitHub account' }
+    return { plan: null, metrics: [], error: `Copilot API ${outcome.status}` }
+  }
+
+  const data = outcome.data
+  const plan = copilotPlanLabel(data.copilot_plan, data.access_type_sku)
+  if (typeof data.access_type_sku === 'string' && data.access_type_sku.trim().toLowerCase() === 'subscription_ended') {
+    return { plan, metrics: [], error: 'Copilot subscription ended' }
+  }
+
+  const { metrics, unavailable } = copilotMetrics(data)
+  if (metrics.length > 0) return { plan, metrics, error: null }
+  if (unavailable) return { plan, metrics: [], error: 'Credit usage unavailable from GitHub' }
+  const tokenBased = boolValue(data.token_based_billing) === true
+  const anyUnlimited = Object.values(data.quota_snapshots ?? {}).some(s => s && isUnlimited(s))
+  // Token-billed seats and explicitly unlimited buckets are not metered windows:
+  // show the plan without inventing usage.
+  return { plan, metrics: [], error: tokenBased || anyUnlimited ? null : 'No usage data' }
 }

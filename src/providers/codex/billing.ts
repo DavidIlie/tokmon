@@ -1,19 +1,29 @@
-import { readFile, readdir, stat as fsStat } from 'node:fs/promises'
+import { readFile, readdir, stat as fsStat, access } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 import { readJson } from '../../http'
-import type { Account, BillingResult, Metric } from '../types'
+import type { Account, BillingResult } from '../types'
 import { identityFields } from '../_shared/identity'
 import { identityFromIdToken } from '../_shared/jwt'
-import { numberValue, percentMetric } from '../_shared/metric'
-import { epochMilliseconds, msToIso } from '../_shared/time'
+import { numberValue } from '../_shared/metric'
 import { readMacKeychainRaw } from '../_shared/keychain'
 import { codexHomes } from './usage'
 import { fetchQuotaSource } from '../_shared/quota-source'
+import { readCodexAppServerRateLimits, type CodexAppServerResult } from './app-server'
+import {
+  codexLimitMetrics, codexPlanLabel, limitsFromAppServer, limitsFromRollout, limitsFromWham, rolloutLimitId,
+} from './limits'
 
-const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
-const RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
+export { codexLimitMetrics, limitsFromAppServer, limitsFromWham } from './limits'
+
+const DEFAULT_CHATGPT_BASE = 'https://chatgpt.com/backend-api'
+// One budget for the whole read, inside the daemon's 30 s per-account fetch
+// timeout. The CLI may use all but FALLBACK_RESERVE_MS of it, so a hung CLI
+// still leaves the HTTP fallback time to answer.
+const BILLING_BUDGET_MS = 20_000
+const FALLBACK_RESERVE_MS = 8_000
+const HTTP_TIMEOUT_MS = 10_000
 
 interface CodexAuth {
   accessToken: string
@@ -28,11 +38,15 @@ function chatGptPlanLabel(planType: unknown): string | null {
   const p = planType.trim().toLowerCase()
   const labels: Record<string, string> = {
     free: 'ChatGPT Free',
+    go: 'ChatGPT Go',
     plus: 'ChatGPT Plus',
     pro: 'ChatGPT Pro',
+    prolite: 'ChatGPT Pro Lite',
     team: 'ChatGPT Team',
+    business: 'ChatGPT Business',
     enterprise: 'ChatGPT Enterprise',
     edu: 'ChatGPT Edu',
+    education: 'ChatGPT Edu',
   }
   if (labels[p]) return labels[p]
   return `ChatGPT ${p.charAt(0).toUpperCase()}${p.slice(1)}`
@@ -45,16 +59,18 @@ function codexIdentity(idToken: unknown): Pick<CodexAuth, 'email' | 'displayName
   return { email, displayName, plan: plan ?? undefined }
 }
 
+function authFromJson(auth: any): CodexAuth | null {
+  const accessToken = typeof auth?.tokens?.access_token === 'string' ? auth.tokens.access_token.trim() : ''
+  if (!accessToken) return null
+  const accountId = typeof auth?.tokens?.account_id === 'string' && auth.tokens.account_id.trim()
+    ? auth.tokens.account_id.trim()
+    : undefined
+  return { accessToken, accountId, ...codexIdentity(auth?.tokens?.id_token) }
+}
+
 async function readAuthFile(home: string): Promise<CodexAuth | null> {
   try {
-    const raw = await readFile(join(home, 'auth.json'), 'utf-8')
-    const auth = JSON.parse(raw)
-    const accessToken = typeof auth?.tokens?.access_token === 'string' ? auth.tokens.access_token.trim() : ''
-    if (!accessToken) return null
-    const accountId = typeof auth?.tokens?.account_id === 'string' && auth.tokens.account_id.trim()
-      ? auth.tokens.account_id.trim()
-      : undefined
-    return { accessToken, accountId, ...codexIdentity(auth?.tokens?.id_token) }
+    return authFromJson(JSON.parse(await readFile(join(home, 'auth.json'), 'utf-8')))
   } catch {
     return null
   }
@@ -63,154 +79,121 @@ async function readAuthFile(home: string): Promise<CodexAuth | null> {
 async function readKeychainAuth(): Promise<CodexAuth | null> {
   try {
     const raw = await readMacKeychainRaw('Codex Auth')
-    if (!raw) return null
-    const auth = JSON.parse(raw)
-    const accessToken = typeof auth?.tokens?.access_token === 'string' ? auth.tokens.access_token.trim() : ''
-    if (!accessToken) return null
-    const accountId = typeof auth?.tokens?.account_id === 'string' && auth.tokens.account_id.trim()
-      ? auth.tokens.account_id.trim()
-      : undefined
-    return { accessToken, accountId, ...codexIdentity(auth?.tokens?.id_token) }
+    return raw ? authFromJson(JSON.parse(raw)) : null
   } catch {
     return null
   }
 }
 
-async function getAuth(homeDir?: string): Promise<CodexAuth | null> {
-  for (const home of codexHomes(homeDir)) {
+/** The stored login and the CODEX_HOME it belongs to, whose config.toml then applies to it. */
+async function getAuth(homeDir?: string): Promise<{ auth: CodexAuth; home: string } | null> {
+  const homes = codexHomes(homeDir)
+  for (const home of homes) {
     const auth = await readAuthFile(home)
-    if (auth) return auth
+    if (auth) return { auth, home }
   }
   // The keychain "Codex Auth" item is a single machine-wide slot that belongs to
   // the default account — never attribute it to a custom-home (alt) account.
-  if (!homeDir && process.platform === 'darwin') return readKeychainAuth()
+  // It pairs with the CLI's own home: CODEX_HOME, else ~/.codex.
+  if (!homeDir && process.platform === 'darwin') {
+    const auth = await readKeychainAuth()
+    return auth ? { auth, home: homes[0] } : null
+  }
   return null
 }
 
-function planLabel(planType: unknown): string | null {
-  if (typeof planType !== 'string' || !planType.trim()) return null
-  const p = planType.trim().toLowerCase()
-  if (p === 'prolite') return 'Pro 5x'
-  if (p === 'pro') return 'Pro 20x'
-  return planType.charAt(0).toUpperCase() + planType.slice(1)
-}
-
-function resetDateMs(window: any): number | null {
-  if (!window) return null
-  const absolute = numberValue(window.reset_at ?? window.resets_at)
-  if (absolute !== undefined) return epochMilliseconds(absolute)
-  const after = numberValue(window.reset_after_seconds)
-  if (after !== undefined) return Date.now() + after * 1000
-  for (const key of ['reset_at', 'resets_at']) {
-    const raw = window[key]
-    if (typeof raw === 'string' && raw.trim()) {
-      const parsed = new Date(raw).getTime()
-      if (Number.isFinite(parsed)) return parsed
+/** The CODEX_HOME an alternate account's CLI should run against; undefined for the default account. */
+async function appServerHome(homeDir?: string): Promise<string | null | undefined> {
+  if (!homeDir) return undefined
+  for (const home of codexHomes(homeDir)) {
+    for (const marker of ['auth.json', 'config.toml', 'sessions']) {
+      try { await access(join(home, marker)); return home } catch {}
     }
   }
+  // Not a Codex home: starting the CLI there would only create one.
   return null
 }
 
-function resetFrom(window: any): string | null {
-  const ms = resetDateMs(window)
-  return ms === null ? null : msToIso(ms)
-}
-
-function windowSeconds(window: any): number | undefined {
-  const seconds = numberValue(window?.limit_window_seconds ?? window?.period_seconds ?? window?.window_seconds)
-  if (seconds !== undefined) return seconds
-  const minutes = numberValue(window?.limit_window_minutes ?? window?.window_minutes ?? window?.period_minutes)
-  return minutes === undefined ? undefined : minutes * 60
-}
-
-function normalizedUsedPercent(window: any, percent: unknown): number | undefined {
-  const used = numberValue(percent)
-  if (used === undefined) return undefined
-  const periodSeconds = windowSeconds(window)
-  const resetMs = resetDateMs(window)
-  if (periodSeconds && resetMs) {
-    const elapsedMs = periodSeconds * 1000 - Math.max(0, resetMs - Date.now())
-    if (elapsedMs <= 60_000 && used <= 1) return 0
+/**
+ * Honour `chatgpt_base_url` from config.toml as the CLI does (self-hosted or
+ * regional backends), read from the same home the login came from.
+ */
+async function chatGptBaseUrl(home: string): Promise<string> {
+  let contents: string
+  try { contents = await readFile(join(home, 'config.toml'), 'utf-8') } catch { return DEFAULT_CHATGPT_BASE }
+  for (const rawLine of contents.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim()
+    if (line.startsWith('[')) break
+    const match = /^chatgpt_base_url\s*=\s*["']?([^"']+)["']?$/.exec(line)
+    if (!match) continue
+    let base = match[1].trim().replace(/\/+$/, '')
+    if (!/^https:\/\//.test(base)) return DEFAULT_CHATGPT_BASE
+    if (/^https:\/\/(chatgpt\.com|chat\.openai\.com)$/.test(base)) base += '/backend-api'
+    return base
   }
-  return Math.max(0, used)
+  return DEFAULT_CHATGPT_BASE
 }
 
-function metricLabelForAdditional(window: any): string | null {
-  const name = String(window?.limit_name ?? window?.name ?? window?.metered_feature ?? window?.feature ?? '').toLowerCase()
-  if (!name.includes('spark')) return null
-  const seconds = windowSeconds(window)
-  return name.includes('week') || (seconds !== undefined && seconds >= 6 * 24 * 60 * 60) ? 'Spark Weekly' : 'Spark'
+function usageUrl(base: string): string {
+  // ChatGPT backends serve /wham/usage; a Codex API gateway serves /api/codex/usage.
+  return base.includes('/backend-api') ? `${base}/wham/usage` : `${base}/api/codex/usage`
 }
 
-function additionalRateLimits(rl: any): any[] {
-  const raw = rl?.additional_rate_limits ?? rl?.additionalRateLimits ?? rl?.additional
-  if (Array.isArray(raw)) return raw
-  if (raw && typeof raw === 'object') return Object.values(raw)
-  return []
-}
+export type AppServerReader = (options: { codexHome?: string; deadline?: number }) => Promise<CodexAppServerResult>
 
-export function codexWindowMetrics(rl: any, headerPct?: (name: string) => number | undefined): Metric[] {
-  const metrics: Metric[] = []
-  const primary = rl?.primary_window ?? rl?.primary ?? null
-  const secondary = rl?.secondary_window ?? rl?.secondary ?? null
-  // Some unlimited plans expose generic zero-valued headers without exposing
-  // quota windows. A header can fill a missing percentage on a real window,
-  // but it must never manufacture a bounded quota from an absent window.
-  const primaryPct = normalizedUsedPercent(
-    primary,
-    primary?.used_percent ?? primary?.percent_used
-      ?? (primary ? headerPct?.('x-codex-primary-used-percent') : undefined),
-  )
-  const secondaryPct = normalizedUsedPercent(
-    secondary,
-    secondary?.used_percent ?? secondary?.percent_used
-      ?? (secondary ? headerPct?.('x-codex-secondary-used-percent') : undefined),
-  )
-
-  if (primaryPct !== undefined) metrics.push(percentMetric('Session', primaryPct, resetFrom(primary), true))
-  if (secondaryPct !== undefined) metrics.push(percentMetric('Weekly', secondaryPct, resetFrom(secondary)))
-
-  for (const item of additionalRateLimits(rl)) {
-    const label = metricLabelForAdditional(item)
-    if (!label) continue
-    const used = normalizedUsedPercent(item, item?.used_percent ?? item?.percent_used)
-    if (used === undefined) continue
-    metrics.push(percentMetric(label, used, resetFrom(item)))
+async function appServerBilling(
+  account: Account, auth: CodexAuth | null, read: AppServerReader, deadline: number,
+): Promise<{ result: BillingResult | null; failure?: string }> {
+  const home = await appServerHome(account.homeDir)
+  if (home === null) return { result: null, failure: 'missing' }
+  const reply = await read(home ? { codexHome: home, deadline } : { deadline })
+  if (!reply.ok) return { result: null, failure: reply.reason }
+  const limits = limitsFromAppServer(reply.rateLimits)
+  const metrics = codexLimitMetrics(limits)
+  if (metrics.length === 0) return { result: null, failure: 'empty' }
+  const accountPlan = typeof reply.account?.planType === 'string' ? reply.account.planType : undefined
+  const accountEmail = typeof reply.account?.email === 'string' ? reply.account.email : undefined
+  return {
+    result: {
+      plan: auth?.plan ?? codexPlanLabel(limits.planType ?? accountPlan),
+      metrics,
+      error: null,
+      ...identityFields({ email: auth?.email ?? accountEmail, displayName: auth?.displayName }),
+    },
   }
-  return metrics
 }
 
-export function creditBalanceMetric(source: any): Metric | null {
-  const balance = numberValue(source?.credits?.balance ?? source?.credit_balance)
-  return balance !== undefined && balance >= 0
-    ? { key: 'credits', role: 'unbounded', label: 'Credits', used: balance, limit: null, format: { kind: 'count', suffix: 'available' } }
-    : null
+function remainingTimeout(deadline: number): number {
+  return Math.min(HTTP_TIMEOUT_MS, deadline - Date.now())
 }
 
-function appendCredits(metrics: Metric[], source: any): void {
-  const metric = creditBalanceMetric(source)
-  if (metric) metrics.push(metric)
-}
-
-async function fetchResetCredits(headers: Record<string, string>): Promise<number | undefined> {
+async function fetchResetCredits(base: string, headers: Record<string, string>, deadline: number): Promise<number | undefined> {
+  const timeout = remainingTimeout(deadline)
+  if (timeout <= 0) return undefined
   try {
-    const res = await fetch(RESET_CREDITS_URL, {
+    const res = await fetch(`${base}/wham/rate-limit-reset-credits`, {
       headers: {
         ...headers,
         'OpenAI-Beta': 'codex-1',
         'originator': 'Codex Desktop',
       },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(timeout),
     })
     if (!res.ok) return undefined
     const data = await readJson<any>(res)
-    return numberValue(data?.available_count ?? data?.available ?? data?.remaining)
+    const count = numberValue(data?.available_count ?? data?.available ?? data?.remaining)
+    return count !== undefined && count >= 0 ? count : undefined
   } catch {
     return undefined
   }
 }
 
-async function liveBilling(auth: CodexAuth, failure?: { status?: number }): Promise<BillingResult | null> {
+// Fallback when the CLI cannot be started (not on PATH, older than app-server) or does not answer in time:
+// the same read-only endpoint the CLI calls, with the CLI's own stored token.
+// Tokmon never refreshes that token, so it can never rotate the CLI's login away.
+async function liveBilling(
+  auth: CodexAuth, home: string, deadline: number, failure?: { status?: number },
+): Promise<BillingResult | null> {
   try {
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${auth.accessToken}`,
@@ -219,13 +202,16 @@ async function liveBilling(auth: CodexAuth, failure?: { status?: number }): Prom
     }
     if (auth.accountId) headers['ChatGPT-Account-Id'] = auth.accountId
 
-    const res = await fetch(USAGE_URL, { headers, signal: AbortSignal.timeout(10000) })
+    const base = await chatGptBaseUrl(home)
+    const timeout = remainingTimeout(deadline)
+    if (timeout <= 0) return null
+    const res = await fetch(usageUrl(base), { headers, signal: AbortSignal.timeout(timeout) })
     if (!res.ok) {
       if (failure) failure.status = res.status
       return null
     }
     const data = await readJson<any>(res)
-    if (!data) return null
+    if (!data || typeof data !== 'object') return null
 
     const headerPct = (name: string): number | undefined => {
       const h = res.headers.get(name)
@@ -233,20 +219,14 @@ async function liveBilling(auth: CodexAuth, failure?: { status?: number }): Prom
       const n = Number(h)
       return Number.isFinite(n) ? n : undefined
     }
-
-    const metrics: Metric[] = []
-    metrics.push(...codexWindowMetrics(data.rate_limit ?? data, headerPct))
-    appendCredits(metrics, data)
-
+    const limits = limitsFromWham(data, headerPct)
     // Prefer the value already in the usage response; only pay for a second round-trip when absent.
-    const resetCredits = numberValue(data?.rate_limit_reset_credits?.available_count ?? data?.rate_limit_reset_credits?.available)
-      ?? await fetchResetCredits(headers)
-    if (resetCredits !== undefined && resetCredits >= 0) {
-      metrics.push({ label: 'Resets', used: resetCredits, limit: null, format: { kind: 'count', suffix: 'available' } })
+    if (limits.resetCredits === undefined && base.includes('/backend-api')) {
+      limits.resetCredits = await fetchResetCredits(base, headers, deadline)
     }
-
+    const metrics = codexLimitMetrics(limits)
     if (metrics.length === 0) return null
-    return { plan: auth.plan ?? planLabel(data.plan_type), metrics, error: null, ...identityFields(auth) }
+    return { plan: auth.plan ?? codexPlanLabel(limits.planType), metrics, error: null, ...identityFields(auth) }
   } catch {
     return null
   }
@@ -292,8 +272,9 @@ async function newestRolloutFiles(homeDir?: string): Promise<{ path: string; mti
   return all.sort((a, b) => b.mtime - a.mtime).slice(0, SNAPSHOT_CANDIDATES)
 }
 
-async function lastRateLimits(path: string): Promise<any | null> {
-  let last: any = null
+/** The newest `rate_limits` snapshot per limit id. Model-specific ids must not overwrite the main allowance. */
+export async function lastRateLimits(path: string): Promise<Map<string, Record<string, any>> | null> {
+  const byId = new Map<string, Record<string, any>>()
   try {
     const size = (await fsStat(path)).size
     const input = createReadStream(path, { start: Math.max(0, size - MAX_SNAPSHOT_TAIL_BYTES) })
@@ -302,36 +283,37 @@ async function lastRateLimits(path: string): Promise<any | null> {
     for await (const line of rl) {
       if (!line.includes('rate_limits')) continue
       try {
-        const obj = JSON.parse(line)
-        if (obj?.payload?.rate_limits) last = obj.payload.rate_limits
+        const snapshot = JSON.parse(line)?.payload?.rate_limits
+        if (!snapshot || typeof snapshot !== 'object') continue
+        // Proxied sessions record an empty shell (every window null); it says nothing.
+        if (!snapshot.primary && !snapshot.secondary && !snapshot.credits && !snapshot.individual_limit) continue
+        byId.set(rolloutLimitId(snapshot), snapshot)
       } catch {}
     }
   } catch {
     return null
   }
-  return last
+  return byId.size > 0 ? byId : null
 }
 
 // A brand-new session file has no rate_limits yet, so walk newest-first until one does.
 async function snapshotBilling(homeDir?: string, auth: CodexAuth | null = null): Promise<(BillingResult & { asOfMs: number }) | null> {
   for (const file of await newestRolloutFiles(homeDir)) {
-    const last = await lastRateLimits(file.path)
-    if (!last) continue
-
-    const metrics: Metric[] = []
-    metrics.push(...codexWindowMetrics(last.rate_limit ?? last))
-    appendCredits(metrics, last)
-    const resetCredits = numberValue(last?.rate_limit_reset_credits?.available_count ?? last?.rate_limit_reset_credits?.available)
-    if (resetCredits !== undefined && resetCredits >= 0) {
-      metrics.push({ label: 'Resets', used: resetCredits, limit: null, format: { kind: 'count', suffix: 'available' } })
-    }
+    const byId = await lastRateLimits(file.path)
+    if (!byId) continue
+    const limits = limitsFromRollout(byId)
+    if (!limits) continue
+    const metrics = codexLimitMetrics(limits)
     if (metrics.length === 0) continue
-    return { plan: auth?.plan ?? planLabel(last.plan_type), metrics, error: null, asOfMs: file.mtime, ...identityFields(auth) }
+    return { plan: auth?.plan ?? codexPlanLabel(limits.planType), metrics, error: null, asOfMs: file.mtime, ...identityFields(auth) }
   }
   return null
 }
 
-export async function codexBilling(account: Account): Promise<BillingResult> {
+export async function codexBilling(
+  account: Account,
+  deps: { readAppServer?: AppServerReader; budgetMs?: number; fallbackReserveMs?: number } = {},
+): Promise<BillingResult> {
   if (account.quotaSource) {
     const fetched = await fetchQuotaSource(account.quotaSource, {
       'OpenAI-Beta': 'codex-1',
@@ -343,18 +325,30 @@ export async function codexBilling(account: Account): Promise<BillingResult> {
     if (res.status === 401) return { plan: null, metrics: [], error: 'API key rejected' }
     if (!res.ok) return { plan: null, metrics: [], error: `API ${res.status}` }
     const data = await readJson<any>(res)
-    if (!data) return { plan: null, metrics: [], error: 'Unexpected API response' }
-    const metrics = codexWindowMetrics(data.rate_limit ?? data)
-    appendCredits(metrics, data)
-    if (metrics.length === 0) return { plan: chatGptPlanLabel(data.plan_type), metrics: [], error: 'Unexpected API response' }
-    return { plan: chatGptPlanLabel(data.plan_type), metrics, error: null }
+    if (!data || typeof data !== 'object') return { plan: null, metrics: [], error: 'Unexpected API response' }
+    const limits = limitsFromWham(data)
+    const metrics = codexLimitMetrics(limits)
+    if (metrics.length === 0) return { plan: chatGptPlanLabel(limits.planType), metrics: [], error: 'Unexpected API response' }
+    return { plan: chatGptPlanLabel(limits.planType), metrics, error: null }
   }
-  const auth = await getAuth(account.homeDir)
+  const deadline = Date.now() + (deps.budgetMs ?? BILLING_BUDGET_MS)
+  const stored = await getAuth(account.homeDir)
+  const auth = stored?.auth ?? null
+
+  // 1. The official CLI's own answer (it owns and refreshes the login).
+  const viaCli = await appServerBilling(
+    account, auth, deps.readAppServer ?? readCodexAppServerRateLimits, deadline - (deps.fallbackReserveMs ?? FALLBACK_RESERVE_MS),
+  )
+  if (viaCli.result) return viaCli.result
+
+  // 2. The endpoint the CLI itself calls, with its stored token, read-only.
   const failure: { status?: number } = {}
-  if (auth) {
-    const live = await liveBilling(auth, failure)
+  if (stored) {
+    const live = await liveBilling(stored.auth, stored.home, deadline, failure)
     if (live) return live
   }
+
+  // 3. The newest snapshot the CLI wrote into a rollout log.
   const snap = await snapshotBilling(account.homeDir, auth)
   // Serve offline snapshots while they're plausibly current; a day-old snapshot
   // behind a failing live API is misinformation, not data. asOfMs stays on the
@@ -362,12 +356,19 @@ export async function codexBilling(account: Account): Promise<BillingResult> {
   if (snap && Date.now() - snap.asOfMs < SNAPSHOT_STALE_MS) {
     return snap
   }
+  // Without a token file the CLI may still be signed in (keyring storage); only
+  // its own "not signed in" answer, or no CLI at all, means logged out.
+  const signedOut = viaCli.failure === 'unauthenticated' || (!auth && viaCli.failure === 'missing')
   return {
     plan: auth?.plan ?? snap?.plan ?? null,
     metrics: [],
-    error: auth
-      ? `Usage API failed${failure.status ? ` (HTTP ${failure.status})` : ''} — run codex to refresh`
-      : 'Not logged in — run codex',
+    error: signedOut
+      ? 'Not logged in — run codex'
+      : failure.status === 401
+        ? 'Codex login expired — open codex to sign in again'
+        : auth
+          ? `Usage API failed${failure.status ? ` (HTTP ${failure.status})` : ''} — run codex to refresh`
+          : 'Codex did not report usage — run codex to refresh',
     ...identityFields(auth),
   }
 }
