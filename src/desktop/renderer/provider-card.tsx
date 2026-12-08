@@ -6,6 +6,7 @@ import { accountIdentity } from './privacy'
 import { providerMark, providerMonogram } from './provider-icons'
 import { ProviderUsageStats } from './provider-usage-stats'
 import {
+  MAX_PINS,
   accountQuotas,
   activeSince,
   freshness,
@@ -87,12 +88,12 @@ function PinToggle({ pinned, pinPosition, pinCount, name, deny, onToggle }: {
   pinCount: number
   name: string
   deny: boolean
-  onToggle(replaceSecond: boolean): void
+  onToggle(replaceLast: boolean): void
 }) {
   const label = pinned && pinPosition
     ? `Unpin ${name} from position ${pinPosition} in the menu bar`
-    : pinCount >= 2
-      ? `Pin ${name} by replacing position 2 in the menu bar with Option-click or Option-Enter`
+    : pinCount >= MAX_PINS
+      ? `Pin ${name} by replacing position ${MAX_PINS} in the menu bar with Option-click or Option-Enter`
       : `Pin ${name} to position ${pinCount + 1} in the menu bar`
   return (
     <button
@@ -180,7 +181,7 @@ interface ProviderCardProps {
   refreshing: boolean
   now: number
   onToggle(): void
-  onPin(replaceSecond: boolean): void
+  onPin(replaceLast: boolean): void
   onArrow(direction: 'up' | 'down'): void
   onRemoveAccount(account: WebAccount): void
 }

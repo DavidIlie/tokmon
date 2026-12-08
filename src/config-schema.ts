@@ -72,7 +72,7 @@ export interface TrayConfig {
   pinnedAccount: string | null
   /** @deprecated Account-scoped pins; migrated to `pinnedProviders` (account→provider) at read time. */
   pins: string[]
-  /** Menu-bar pins: provider ids, max 2, order = menu-bar order. The source of truth. */
+  /** Menu-bar pins: provider ids, max MAX_PINNED_PROVIDERS, order = menu-bar order. The source of truth. */
   pinnedProviders: string[]
   launchAtLogin: boolean
   theme: 'dark'
@@ -126,7 +126,7 @@ export function normalizeStringIdList(raw: unknown, max: number): string[] {
   return out
 }
 
-export const MAX_PINNED_PROVIDERS = 2
+export const MAX_PINNED_PROVIDERS = 3
 
 /** Keep only selectable provider ids, preserving first-seen order. */
 export function cleanProviderSelection(

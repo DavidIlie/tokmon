@@ -1,4 +1,4 @@
-import type { Config, MenuBarConfig, MenuBarDensity } from '../../config-schema'
+import { MAX_PINNED_PROVIDERS, type Config, type MenuBarConfig, type MenuBarDensity } from '../../config-schema'
 import type { WebAccount, WebSnapshot } from '../../web/contract'
 import { formatCompactTokens } from '../../shared/format'
 import { percentText, resolveQuotaViews, usageFromHeadroom } from '../../usage-semantics'
@@ -175,7 +175,7 @@ export function menuBarValuesFromSnapshot(
   config: Config,
   pins: readonly string[],
 ): MenuBarSegmentValue[] {
-  return pins.slice(0, 2).map(providerId => {
+  return pins.slice(0, MAX_PINNED_PROVIDERS).map(providerId => {
     const provider = snapshot.providers.find(candidate => candidate.id === providerId)
     const accounts = snapshot.accounts.filter(account => account.providerId === providerId)
     const label = config.tray.menuBarValue === 'todayTokens'
@@ -361,7 +361,7 @@ function createPlan(
  * Auto mode follows one deterministic degradation ladder and never mutates pins.
  */
 export function buildMenuBarPlan(input: BuildMenuBarPlanInput): MenuBarPlan {
-  const values = input.values.slice(0, 2)
+  const values = input.values.slice(0, MAX_PINNED_PROVIDERS)
   const initialDensity = input.config.mode === 'auto'
     ? autoDensity(input.config.density, input.displayWidthPt)
     : input.config.density
@@ -388,13 +388,14 @@ export function buildMenuBarPlan(input: BuildMenuBarPlanInput): MenuBarPlan {
     item[key] = false
     rebuild()
   }
-  // Secondary content yields before primary content, with progress before value.
-  if (plan.width > budget) hide(1, 'progress')
-  if (plan.width > budget) hide(0, 'progress')
-  if (plan.width > budget) hide(1, 'value')
-  if (plan.width > budget) hide(0, 'value')
-  if (plan.width > budget && visibility[1]) {
-    visibility[1]!.present = false
+  // Later pins yield before earlier ones, progress before value, and content
+  // before whole providers; the first pin keeps at least its mark.
+  const last = visibility.length - 1
+  for (const key of ['progress', 'value'] as const) {
+    for (let index = last; index >= 0 && plan.width > budget; index--) hide(index, key)
+  }
+  for (let index = last; index >= 1 && plan.width > budget; index--) {
+    visibility[index]!.present = false
     rebuild()
   }
   if (plan.width > budget && visibility[0]) {

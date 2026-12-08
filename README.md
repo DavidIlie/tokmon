@@ -62,7 +62,7 @@ signed and notarized. Windows builds are currently unsigned.
 | Web dashboard | Charts, filtering, all-time history, and exports | `tokmon serve` |
 | Desktop | A customisable menu-bar summary and quick account details | Install from Releases |
 
-Pin up to two providers directly from their desktop cards, then decide exactly
+Pin up to three providers directly from their desktop cards, then decide exactly
 what the macOS menu bar shows: provider marks, usage or today's tokens, optional
 progress lines, and comfortable, compact, or tight spacing. Auto layout adapts
 to smaller displays; Custom mode exposes half-point edge and gap controls.

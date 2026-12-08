@@ -4,6 +4,7 @@ import { glyphs } from './glyphs'
 import { AccountFormView, type AccountForm } from './account-form'
 import { adjustMenuBarSpacing, configLocation, DESKTOP_GRAPH_RANGES, patchMenuBarPresentation, providerDetectionEnabled, redactEmail, removedRowCopy, resetMenuBarPresentation, sanitizeTyped, setMenuBarElementVisibility, setMenuBarValue, toggleProviderSelection, type Config, type TrackedAccountRow } from '../config'
 import { PROVIDER_ORDER, PROVIDERS } from '../providers'
+import { MAX_PINNED_PROVIDERS } from '../config-schema'
 import { systemTimezone } from '../tz'
 import { CaretText, truncateName } from './shared'
 import { useTuiTheme } from './theme'
@@ -494,7 +495,7 @@ export const SettingsView = memo(function SettingsView({
       ) : activeTab === 'theme' ? (
         <Text dimColor>{glyphs().arrowU}{glyphs().arrowD} select  {glyphs().middot}  {glyphs().arrowL}{glyphs().arrowR} adjust  {glyphs().middot}  s/Esc close</Text>
       ) : activeTab === 'desktop' ? (
-        <Text dimColor>{glyphs().arrowU}{glyphs().arrowD} select  {glyphs().middot}  {glyphs().arrowL}{glyphs().arrowR}/space adjust  {glyphs().middot}  pins are capped at 2  {glyphs().middot}  s/Esc close</Text>
+        <Text dimColor>{glyphs().arrowU}{glyphs().arrowD} select  {glyphs().middot}  {glyphs().arrowL}{glyphs().arrowR}/space adjust  {glyphs().middot}  pins are capped at {MAX_PINNED_PROVIDERS}  {glyphs().middot}  s/Esc close</Text>
       ) : activeTab === 'providers' ? (
         <Text dimColor>{glyphs().arrowU}{glyphs().arrowD} select  {glyphs().middot}  space tracking/global discovery  {glyphs().middot}  a per-provider auto-detect  {glyphs().middot}  s/Esc close</Text>
       ) : activeTab === 'accounts' && cursor >= 0 && cursor < trackedAccounts.length ? (

@@ -67,10 +67,10 @@ export function measuredPopoverHeight(contentHeight: number, chromeHeights: read
 export function pinProviderFromCard(
   pins: readonly string[],
   providerId: string,
-  replaceSecond = false,
+  replaceLast = false,
 ): { pins: string[]; rejected: boolean; replaced: boolean } {
-  if (replaceSecond && !pins.includes(providerId) && pins.length >= MAX_PINS) {
-    return { pins: [pins[0]!, providerId], rejected: false, replaced: true }
+  if (replaceLast && !pins.includes(providerId) && pins.length >= MAX_PINS) {
+    return { pins: [...pins.slice(0, MAX_PINS - 1), providerId], rejected: false, replaced: true }
   }
   const result = togglePin(pins, providerId)
   return { ...result, replaced: false }
@@ -81,10 +81,10 @@ export function pinProviderPreservingStoredPins(
   storedPins: readonly string[],
   effectivePins: readonly string[],
   providerId: string,
-  replaceSecond = false,
+  replaceLast = false,
 ): { pins: string[]; rejected: boolean; replaced: boolean } {
   const uniqueStored = [...new Set(storedPins.filter(Boolean))].slice(0, MAX_PINS)
-  return pinProviderFromCard(uniqueStored.length > 0 ? uniqueStored : effectivePins, providerId, replaceSecond)
+  return pinProviderFromCard(uniqueStored.length > 0 ? uniqueStored : effectivePins, providerId, replaceLast)
 }
 
 // ── App ──────────────────────────────────────────────────────────────────────
@@ -294,19 +294,19 @@ export function App() {
     return () => { resize.disconnect(); mutation.disconnect() }
   }, [state?.connection, groups.length, updateScrollEdges])
 
-  const onPinProvider = useCallback((providerId: string, replaceSecond = false) => {
-    const result = pinProviderPreservingStoredPins(storedPins, pins, providerId, replaceSecond)
+  const onPinProvider = useCallback((providerId: string, replaceLast = false) => {
+    const result = pinProviderPreservingStoredPins(storedPins, pins, providerId, replaceLast)
     if (result.replaced) {
       void updateConfig(next => ({
         ...next,
         tray: { ...next.tray, pinnedProviders: result.pins, pins: [], pinnedAccount: null },
       }))
       const name = groups.find(group => group.providerId === providerId)?.name ?? providerId
-      flashToast(`${name} replaced menu bar position 2.`)
+      flashToast(`${name} replaced menu bar position ${MAX_PINS}.`)
       return
     }
     if (result.rejected) {
-      flashToast(`Up to ${MAX_PINS} providers. Option-click to replace position 2.`)
+      flashToast(`Up to ${MAX_PINS} providers. Option-click to replace position ${MAX_PINS}.`)
       setDenyProvider(providerId)
       clearTimeout(denyTimer.current)
       denyTimer.current = setTimeout(() => setDenyProvider(null), 360)
@@ -457,7 +457,7 @@ export function App() {
                     expanded={expanded.has(group.providerId)}
                     deny={denyProvider === group.providerId} refreshing={refreshing} now={now}
                     onToggle={() => onToggleProvider(group.providerId)}
-                    onPin={replaceSecond => onPinProvider(group.providerId, replaceSecond)}
+                    onPin={replaceLast => onPinProvider(group.providerId, replaceLast)}
                     onArrow={direction => onArrow(group.providerId, direction)}
                     onRemoveAccount={removeDetectedAccount}
                   />
