@@ -4,9 +4,9 @@ import { type Config } from '../config'
 import { TOKMON_CAPABILITIES, TOKMON_PROTOCOL_VERSION } from '../rpc/contract'
 import { appVersion, send, sendJson, serveStatic, findWebRoot } from './static'
 import { isDevMode, createViteDevServer, MISSING_BUILD_HTML, type ViteDevServerLike } from './vite-dev'
-import { createDataEngine } from './data-engine'
+import { createDataEngine, type DataEngine } from './data-engine'
 import type { WebSnapshot } from './contract'
-import { resolveEngineConfig } from './config-control'
+import { ConfigPersistenceError, resolveEngineConfig } from './config-control'
 import { mountWsRpc } from './ws'
 import { isAllowedHostHeader, isSameOriginRequest } from './request-guard'
 import { resolveDaemonChannel, type DaemonChannel } from './daemon-channel'
@@ -21,6 +21,11 @@ export interface WebServerController {
   port: number
   snapshot(): WebSnapshot | null
   config(): Config
+  local?: {
+    readonly engine: DataEngine
+    readonly state: { config: Config }
+    readonly runConfigWrite?: <T>(operation: () => Promise<T>) => Promise<T>
+  }
   stop(): Promise<void>
 }
 
@@ -148,6 +153,26 @@ export async function startWebServer(opts: StartOptions): Promise<WebServerContr
   let vite: ViteDevServerLike | null = null
   let engine: ReturnType<typeof createDataEngine> | null = null
   let closeWsRpc: (() => Promise<void>) | null = null
+  let shuttingDown = false
+  const inFlightConfigWrites = new Set<Promise<void>>()
+
+  const runConfigWrite = <T>(operation: () => Promise<T>): Promise<T> => {
+    if (shuttingDown) {
+      return Promise.reject(new ConfigPersistenceError('daemon is shutting down'))
+    }
+    const op = Promise.resolve().then(operation)
+    const tracked = op.then(() => undefined, () => undefined)
+    inFlightConfigWrites.add(tracked)
+    void tracked.finally(() => { inFlightConfigWrites.delete(tracked) })
+    return op
+  }
+
+  const drainConfigWrites = async (): Promise<void> => {
+    while (inFlightConfigWrites.size > 0) {
+      await Promise.all([...inFlightConfigWrites])
+    }
+  }
+
   try {
     if (isDevMode()) vite = await createViteDevServer(server, log)
     const webRoot = vite ? null : (opts.webRoot ?? findWebRoot())
@@ -166,7 +191,7 @@ export async function startWebServer(opts: StartOptions): Promise<WebServerContr
       ownerKind,
       channel,
     ))
-    closeWsRpc = await mountWsRpc(server, { engine, state })
+    closeWsRpc = await mountWsRpc(server, { engine, state, runConfigWrite })
     const bindHost = state.config.allowNetworkAccess ? NETWORK_HOST : LOOPBACK_HOST
     const port = await listenWithFallback(server, opts.port ?? DEFAULT_PORT, bindHost)
     const serverUrl = `http://${LOOPBACK_HOST}:${port}`
@@ -176,24 +201,32 @@ export async function startWebServer(opts: StartOptions): Promise<WebServerContr
     }
     engine.start()
 
-    let stopped = false
+    let stopPromise: Promise<void> | null = null
     return {
       url: serverUrl,
       port,
       snapshot: engine.snapshot,
       config: () => state.config,
-      stop: async () => {
-        if (stopped) return
-        stopped = true
-        engine?.stop()
-        await closeWsRpc?.().catch(() => {})
-        server.closeAllConnections?.()
-        await closeServer(server)
-        try { await vite?.close() } catch {}
+      local: { engine, state, runConfigWrite },
+      stop: () => {
+        stopPromise ??= (async () => {
+          shuttingDown = true
+          await drainConfigWrites()
+          engine?.stop()
+          await engine?.drainPersist?.()
+          await closeWsRpc?.().catch(() => {})
+          server.closeAllConnections?.()
+          await closeServer(server)
+          try { await vite?.close() } catch {}
+        })()
+        return stopPromise
       },
     }
   } catch (error) {
+    shuttingDown = true
+    await drainConfigWrites().catch(() => {})
     engine?.stop()
+    await engine?.drainPersist?.().catch(() => {})
     await closeWsRpc?.().catch(() => {})
     server.closeAllConnections?.()
     await closeServer(server)

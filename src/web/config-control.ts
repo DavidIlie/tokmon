@@ -159,6 +159,9 @@ function mergeCapabilityFields(incomingConfig: Config, current: Config): Record<
           graphRangeDays: hasOwn(incomingDesktop, 'graphRangeDays')
             ? incomingDesktop.graphRangeDays
             : current.desktop.graphRangeDays,
+          headerStyle: hasOwn(incomingDesktop, 'headerStyle')
+            ? incomingDesktop.headerStyle
+            : current.desktop.headerStyle,
         }
       : current.desktop,
   }

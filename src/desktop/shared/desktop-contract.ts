@@ -3,9 +3,11 @@ import type { Config, WebSnapshot } from '../../web/contract'
 export const DESKTOP_CHANNELS = {
   getState: 'tokmon:desktop:get-state',
   state: 'tokmon:desktop:state',
+  statePatch: 'tokmon:desktop:state-patch',
   popoverHidden: 'tokmon:desktop:popover-hidden',
   refresh: 'tokmon:desktop:refresh',
   setConfig: 'tokmon:desktop:set-config',
+  syncLoginItem: 'tokmon:desktop:sync-login-item',
   retryConnection: 'tokmon:desktop:retry-connection',
   openDashboard: 'tokmon:desktop:open-dashboard',
   openDownloadPage: 'tokmon:desktop:open-download-page',
@@ -101,6 +103,8 @@ export interface DesktopDaemonState {
 }
 
 export interface DesktopState {
+  /** Monotonic state sequence incremented on every store mutation; orders getState vs patches. */
+  stateSeq?: number
   /** Electron bundle identity. Never substitute the attached daemon version. */
   appName: string
   appVersion: string
@@ -122,21 +126,28 @@ export interface DesktopState {
   error: string | null
 }
 
+export type DesktopStatePatch = Partial<DesktopState>
+
+export type DesktopConfigSaveResult =
+  | { ok: true; config: Config; configRevision: number }
+  | { ok: false; conflict: { config: Config; configRevision: number } }
+
 export interface DesktopApi {
   getState(): Promise<DesktopState>
   subscribe(listener: (state: DesktopState) => void): () => void
+  subscribePatch(listener: (patch: DesktopStatePatch) => void): () => void
   /** Fired after every native popover hide so renderer navigation resets. */
   subscribePopoverHidden(listener: () => void): () => void
   refresh(scope?: DesktopRefreshScope): Promise<void>
-  setConfig(config: Config, expectedRevision: number): Promise<DesktopState>
+  setConfig(config: Config, expectedRevision: number): Promise<DesktopConfigSaveResult>
+  syncLoginItem(): Promise<DesktopLoginItemState>
   retryConnection(): Promise<void>
   openDashboard(path?: DashboardPath): Promise<void>
   openDownloadPage(): Promise<void>
   checkForUpdates(): Promise<void>
   installUpdate(): Promise<boolean>
   setPopoverHeight(height: number): Promise<void>
-  /** Push the composed menu-bar strip (macOS). No-op on platforms without `setTitle`. */
-  /** Resolves false when main rejected the paint as superseded; the renderer must repaint. */
+  /** Push the composed menu-bar strip (macOS). Retained for compatibility/preview. */
   sendTrayStrip(payload: TrayStripPayload): Promise<boolean>
   quit(): Promise<void>
 }

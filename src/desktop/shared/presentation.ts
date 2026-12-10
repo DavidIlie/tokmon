@@ -1,10 +1,10 @@
-import type { Config, Metric, WebAccount, WebSnapshot } from '../../web/contract'
-import { MAX_PINNED_PROVIDERS, PROVIDER_META, PROVIDER_ORDER } from '../../web/contract'
+import type { Config, DesktopHeaderStyle, Metric, WebAccount, WebSnapshot } from '../../web/contract'
+import { DESKTOP_HEADER_STYLES, MAX_PINNED_PROVIDERS, PROVIDER_META, PROVIDER_ORDER } from '../../web/contract'
 import { aggregateDashboardData } from '../../dashboard-data'
-import { formatCurrency, formatTokens, resetParts } from '../../shared/format'
+import { resetParts } from '../../shared/format'
 import type { DesktopState } from './desktop-contract'
 import type { DashboardData } from '../../types'
-import { billingStatus, deriveQuotaView, headroomContributorIds, percentText, resolveQuotaViews, staleAfterMs, tightestQuotaView, type HeadroomView, type QuotaView } from '../../usage-semantics'
+import { billingStatus, deriveQuotaView, headroomContributorIds, percentText, resolveQuotaViews, severity, staleAfterMs, tightestQuotaView, usageFromHeadroom, type HeadroomView, type QuotaView, type Severity } from '../../usage-semantics'
 
 // ── Severity ─────────────────────────────────────────────────────────────────
 // The availability band + text tag are single-sourced in usage-semantics so the
@@ -12,6 +12,30 @@ import { billingStatus, deriveQuotaView, headroomContributorIds, percentText, re
 // "<1%" percent rule. Re-exported here for the desktop-local call sites
 // (tray/tooltip colour and copy) that already import from this module.
 export { severity, severityTag, percentText, type Severity } from '../../usage-semantics'
+
+// ── Header styles ────────────────────────────────────────────────────────────
+export interface HeaderStyleOption {
+  value: DesktopHeaderStyle
+  /** Short name shared by the header's style switch and the settings control. */
+  label: string
+  /** One line saying what the layout shows. */
+  hint: string
+}
+
+/** Single source for every header layout's name and description, in switch order. */
+export const HEADER_STYLE_OPTIONS: Readonly<Record<DesktopHeaderStyle, HeaderStyleOption>> = {
+  minimal: { value: 'minimal', label: 'Calm', hint: 'Today’s tokens and a spend chart' },
+  scoped: { value: 'scoped', label: 'Scoped', hint: 'Switch between Overview, Quotas, and Spend' },
+  radial: { value: 'radial', label: 'Radial', hint: 'Concentric quota arcs with Today / Week / Month' },
+  rings: { value: 'rings', label: 'Rings', hint: 'Three mini quota rings for your top providers' },
+}
+
+/** Narrow an untrusted stored value (older daemon, localStorage) to a known layout. */
+export function resolveHeaderStyle(value: unknown): DesktopHeaderStyle | null {
+  return typeof value === 'string' && (DESKTOP_HEADER_STYLES as readonly string[]).includes(value)
+    ? value as DesktopHeaderStyle
+    : null
+}
 
 // ── Quotas ───────────────────────────────────────────────────────────────────
 export interface Quota {
@@ -106,25 +130,6 @@ export function snapshotUsageTotals(snapshot: WebSnapshot): SnapshotUsageTotals 
   const accounts = snapshot.accounts.filter(account => account.hasUsage)
   if (accounts.length === 0) return null
   return { accounts, dashboard: aggregateDashboardData(accounts.map(account => account.dashboard)) }
-}
-
-export interface TotalsCopy {
-  primary: string
-  secondary: string
-  title: string
-  ariaLabel: string
-}
-
-export function totalsCopy(dashboard: DashboardData): TotalsCopy {
-  const today = `${formatCurrency(dashboard.today.cost)} · ${formatTokens(dashboard.today.tokens)} tokens`
-  const week = `${formatCurrency(dashboard.week.cost)} · ${formatTokens(dashboard.week.tokens)} tokens`
-  const month = `${formatCurrency(dashboard.month.cost)} · ${formatTokens(dashboard.month.tokens)} tokens`
-  return {
-    primary: `Total today ${today}`,
-    secondary: `Month ${formatCurrency(dashboard.month.cost)}`,
-    title: `Today ${today}; This week ${week}; This month ${month}`,
-    ariaLabel: `Cross-provider usage totals. Today ${today}. This week ${week}. This month ${month}.`,
-  }
 }
 
 /** Shared honest usage freshness copy for provider cards and cross-provider totals. */
@@ -225,7 +230,7 @@ export function providerRepresentative(
 export function providerSecondarySummary(rep: ProviderRepresentative): string | null {
   if (rep.dataCount < 2 || rep.floorPct === null || rep.runwayPct === null) return null
   if (rep.floorPct === rep.runwayPct) return null
-  return `highest usage ${percentText(100 - rep.floorPct)} · lowest usage ${percentText(100 - rep.runwayPct)}`
+  return `Busiest ${percentText(100 - rep.floorPct)} · Lightest ${percentText(100 - rep.runwayPct)}`
 }
 
 // ── Reset copy ────────────────────────────────────────────────────────────────
@@ -310,6 +315,153 @@ export function groupByProvider(snapshot: WebSnapshot): ProviderGroup[] {
     })
 }
 
+/** CLIProxy accounts are the only source of usage-only companion logs in a provider. */
+export function groupUsesCliProxy(group: ProviderGroup): boolean {
+  return group.usageAccounts.some(account => account.usageOnly === true)
+}
+
+// ── Cross-provider overview (popover header) ─────────────────────────────────
+export interface ProviderOverviewMetric {
+  providerId: string
+  name: string
+  /** The same headline number the provider card shows; null when no bounded quota exists. */
+  usedPct: number | null
+  remainingPct: number | null
+  /** Reset of the window behind the headline; null for pooled headroom or unknown resets. */
+  resetsAt: number | null
+  /** Usage fields are null when the provider has no loaded usage feed. */
+  todayTokens: number | null
+  todayCost: number | null
+  weekTokens: number | null
+  weekCost: number | null
+  monthTokens: number | null
+  monthCost: number | null
+  active: boolean
+  viaCliProxy: boolean
+  accountCount: number
+  sev: Severity
+}
+
+export interface OverviewTotals {
+  tokens: number
+  cost: number
+}
+
+export interface ProviderOverview {
+  providers: ProviderOverviewMetric[]
+  /** Null while no provider has loaded usage, so "no data yet" never reads as zero. */
+  today: OverviewTotals | null
+  week: OverviewTotals | null
+  month: OverviewTotals | null
+  /** Daily spend across providers, oldest first, aligned on today. */
+  series: number[]
+  /** The provider closest to a limit; null when no provider has bounded quota data. */
+  peak: ProviderOverviewMetric | null
+  /** Honest usage-freshness copy ("Partial usage data"…), or null when current. */
+  status: string | null
+}
+
+function headlineQuota(
+  group: ProviderGroup,
+  headroom: HeadroomView | undefined,
+  activeTimeoutMin: number,
+  now: number,
+): Pick<ProviderOverviewMetric, 'remainingPct' | 'resetsAt' | 'active'> {
+  if (headroom) {
+    // Only a single-account headline has one real window, hence one real reset.
+    const representative = headroom.representativeAccountId === null
+      ? null
+      : group.accounts.find(account => account.id === headroom.representativeAccountId) ?? null
+    return {
+      remainingPct: headroom.value,
+      resetsAt: representative ? accountFloor(representative)?.resetsAt ?? null : null,
+      active: headroom.activeAccountIds.length > 0,
+    }
+  }
+  const rep = providerRepresentative(group.accounts, activeTimeoutMin, now)
+  return { remainingPct: rep.quota?.remaining ?? null, resetsAt: rep.quota?.resetsAt ?? null, active: rep.providerActive }
+}
+
+/** Per-provider headline numbers plus cross-provider totals for the popover header. */
+export function providerOverviewMetrics(
+  groups: readonly ProviderGroup[],
+  snapshot: Pick<WebSnapshot, 'providers' | 'intervalMs'>,
+  config: { tray: Pick<Config['tray'], 'activeTimeoutMin'> },
+  now: number,
+): ProviderOverview {
+  const headroomOf = new Map(snapshot.providers.map(provider => [provider.id as string, provider.headroom]))
+  const dashboards: Array<DashboardData | null> = []
+  const providers = groups.map((group): ProviderOverviewMetric => {
+    const dashboard = aggregateDashboardData(group.usageAccounts.map(account => account.dashboard))
+    dashboards.push(dashboard)
+    const quota = headlineQuota(group, headroomOf.get(group.providerId), config.tray.activeTimeoutMin, now)
+    return {
+      providerId: group.providerId,
+      name: group.name,
+      usedPct: usageFromHeadroom(quota.remainingPct),
+      remainingPct: quota.remainingPct,
+      resetsAt: quota.resetsAt,
+      todayTokens: dashboard?.today.tokens ?? null,
+      todayCost: dashboard?.today.cost ?? null,
+      weekTokens: dashboard?.week.tokens ?? null,
+      weekCost: dashboard?.week.cost ?? null,
+      monthTokens: dashboard?.month.tokens ?? null,
+      monthCost: dashboard?.month.cost ?? null,
+      active: quota.active,
+      viaCliProxy: groupUsesCliProxy(group),
+      accountCount: group.accounts.length,
+      sev: severity(quota.remainingPct),
+    }
+  })
+  const total = aggregateDashboardData(dashboards)
+  const totals = (key: 'today' | 'week' | 'month'): OverviewTotals | null =>
+    total ? { tokens: total[key].tokens, cost: total[key].cost } : null
+  const peak = providers.reduce<ProviderOverviewMetric | null>(
+    (best, provider) => provider.usedPct !== null && (best === null || provider.usedPct > best.usedPct!) ? provider : best,
+    null,
+  )
+  return {
+    providers,
+    today: totals('today'),
+    week: totals('week'),
+    month: totals('month'),
+    series: total?.series ?? [],
+    peak,
+    status: usageDataStatus(groups.flatMap(group => group.usageAccounts), snapshot.intervalMs, now),
+  }
+}
+
+/**
+ * The providers the header gauges draw: pinned first in menu-bar order, then the
+ * rest in list order, preferring ones that have a quota to draw.
+ */
+export function overviewFocusProviders(
+  providers: readonly ProviderOverviewMetric[],
+  pins: readonly string[],
+  limit = 3,
+): ProviderOverviewMetric[] {
+  const byId = new Map(providers.map(provider => [provider.providerId, provider]))
+  const pinned = pins.map(id => byId.get(id)).filter((provider): provider is ProviderOverviewMetric => provider !== undefined)
+  const rest = providers.filter(provider => !pins.includes(provider.providerId))
+  return [
+    ...pinned,
+    ...rest.filter(provider => provider.usedPct !== null),
+    ...rest.filter(provider => provider.usedPct === null),
+  ].slice(0, limit)
+}
+
+/** How the provider list keys its one collapsed metric; follows the scoped header's tabs. */
+export type OverviewScope = 'overview' | 'quotas' | 'spend'
+
+/** Hero token count: one decimal so the numeral keeps its width as it grows ("112.4M"). */
+export function heroTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0'
+  if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`
+  if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k`
+  return String(Math.round(value))
+}
+
 // ── Activity (emphasis only — never reorders, never touches pins) ─────────────
 export function isActive(account: WebAccount, activeTimeoutMin: number, now: number): boolean {
   return !account.usageOnly && account.lastActivityAt !== null && now - account.lastActivityAt <= activeTimeoutMin * 60_000
@@ -330,11 +482,14 @@ export function billingObservedAt(account: WebAccount): number | null {
   return typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt >= 0 ? updatedAt : null
 }
 
-export function billingStaleAfterMs(snapshot: WebSnapshot): number {
+/** The only snapshot field quota freshness reads; cards pass it without the whole snapshot. */
+export type BillingCadence = Pick<WebSnapshot, 'billingIntervalMs'>
+
+export function billingStaleAfterMs(snapshot: BillingCadence): number {
   return staleAfterMs(snapshot.billingIntervalMs)
 }
 
-export function freshness(account: WebAccount, snapshot: WebSnapshot, now: number): Freshness {
+export function freshness(account: WebAccount, snapshot: BillingCadence, now: number): Freshness {
   if (billingStatus(account.billing, account.billingState) === 'error') return 'error'
   if (!account.billing || account.billing.metrics.length === 0) return 'nodata'
   const observedAt = billingObservedAt(account)
@@ -342,9 +497,13 @@ export function freshness(account: WebAccount, snapshot: WebSnapshot, now: numbe
   return 'live'
 }
 
+/** Elapsed time in whole minutes, rounded down: an age must never read older than it is. */
+function elapsedLabel(ms: number): string {
+  return compactDuration(Math.floor(ms / 60_000) * 60) ?? 'moments'
+}
+
 export function staleAgeLabel(account: WebAccount, now: number): string {
-  const duration = compactDuration((now - (billingObservedAt(account) ?? now)) / 1000)
-  return duration ? `Quota observation is ${duration} old` : 'Quota observation is moments old'
+  return `Quota last checked ${elapsedLabel(now - (billingObservedAt(account) ?? now))} ago`
 }
 
 export interface ProviderFreshness {
@@ -357,7 +516,7 @@ export interface ProviderFreshness {
 
 export function providerFreshness(
   accounts: readonly WebAccount[],
-  snapshot: WebSnapshot,
+  snapshot: BillingCadence,
   now: number,
   headroom?: HeadroomView,
   representative: WebAccount | null = null,
@@ -378,16 +537,17 @@ export function providerFreshness(
   const staleCount = stale.length
   if (staleCount === 0) return { state: totalCount ? 'live' : 'nodata', staleCount, totalCount, label: null, title: null }
   const allStale = staleCount === totalCount
-  const oldest = Math.min(...stale.map(account => billingObservedAt(account)!))
-  const age = compactDuration((now - oldest) / 1000) ?? 'moments'
+  // The most recent stale check: "over X ago" then holds for every stale account.
+  const newestStale = Math.max(...stale.map(account => billingObservedAt(account)!))
+  const age = elapsedLabel(now - newestStale)
   return {
     state: allStale ? 'stale' : 'partial',
     staleCount,
     totalCount,
     label: allStale ? 'Stale' : `${staleCount} of ${totalCount} stale`,
     title: totalCount === 1
-      ? `Quota observation is ${age} old`
-      : `${staleCount} of ${totalCount} contributing accounts have stale quota observations; oldest observation is ${age} old`,
+      ? `Quota last checked ${age} ago`
+      : `${staleCount} of ${totalCount} accounts last checked over ${age} ago`,
   }
 }
 
@@ -469,9 +629,28 @@ export function usageAriaValueText(
 }
 
 // ── Background service ───────────────────────────────────────────────────────
-/** One-line identity of the daemon this app talks to, shown in the footer and Desktop settings. */
+/**
+ * Worth a line only when this app is attached to a service it did not start, since
+ * that service's version can then differ from the app's. Null for the normal case
+ * where the app owns its own background service.
+ */
 export function daemonLabel(daemon: DesktopState['daemon']): string | null {
-  if (!daemon) return null
-  const owner = daemon.role === 'owner' ? 'this app' : daemon.ownerKind === 'cli' ? 'CLI' : 'desktop app'
-  return `Background service ${daemon.version} · protocol ${daemon.protocolVersion} · ${owner}`
+  if (!daemon || daemon.role === 'owner') return null
+  return `${daemon.ownerKind === 'cli' ? 'CLI' : 'Shared'} background service ${daemon.version}`
+}
+
+export interface DaemonDiagnostic {
+  label: string
+  value: string
+}
+
+/** Every whitelisted background-service fact, for the collapsed Diagnostics section. */
+export function daemonDiagnostics(daemon: DesktopState['daemon']): DaemonDiagnostic[] {
+  if (!daemon) return [{ label: 'Background service', value: 'Not connected' }]
+  return [
+    { label: 'Background service', value: daemon.version },
+    { label: 'Protocol', value: String(daemon.protocolVersion) },
+    { label: 'Started by', value: daemon.role === 'owner' ? 'This app' : daemon.ownerKind === 'cli' ? 'Tokmon CLI' : 'Another Tokmon app' },
+    { label: 'Channel', value: daemon.channel === 'dev' ? 'Development' : 'Release' },
+  ]
 }

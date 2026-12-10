@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { Duration, Effect, Fiber } from 'effect'
 import type { DashboardData, TableData } from '../types'
 import type { BillingResult, ProviderId } from '../providers/types'
@@ -112,6 +113,8 @@ export interface DataEngine {
    */
   configKey?(): string
   broadcastConfig(config: Config): void
+  /** Awaits any in-flight snapshot cache persist (typically after `stop()`). */
+  drainPersist?(): Promise<void>
   stop(): void
 }
 
@@ -175,6 +178,10 @@ export function createDataEngine(opts: DataEngineOptions): DataEngine {
   let loopFibers: Fiber.Fiber<unknown, unknown>[] = []
 
   let lastPersist = 0
+  let persistInFlight = false
+  let persistPending: WebSnapshot | null = null
+  let persistSeq = 0
+  let persistPromise: Promise<void> | null = null
   let lastReveal = 0
   let lastPublish = 0
   let lastUsageChange = Date.now()
@@ -229,17 +236,56 @@ export function createDataEngine(opts: DataEngineOptions): DataEngine {
     } catch {}
   }
 
-  const persist = () => {
-    if (!current) return
-    if (!current.accounts.some(a => a.hasUsage && a.table != null)) return
-    if (Date.now() - lastPersist < SNAPSHOT_CACHE_THROTTLE_MS) return
-    lastPersist = Date.now()
+  const writeSnapshotCache = async (snapshot: WebSnapshot): Promise<void> => {
+    const dir = cacheDir()
+    const target = snapshotCacheFile()
+    const tmp = `${target}.${process.pid}.${++persistSeq}.tmp`
     try {
-      mkdirSync(cacheDir(), { recursive: true, mode: 0o700 }) // 0o700: owner-only usage data
-      const tmp = `${snapshotCacheFile()}.${process.pid}.tmp`
-      writeFileSync(tmp, JSON.stringify(current), { mode: 0o600 })
-      renameSync(tmp, snapshotCacheFile())
-    } catch {}
+      await mkdir(dir, { recursive: true, mode: 0o700 }) // 0o700: owner-only usage data
+      await writeFile(tmp, JSON.stringify(snapshot), { mode: 0o600 })
+      await rename(tmp, target)
+    } catch {
+      await unlink(tmp).catch(() => {})
+    }
+  }
+
+  const runPersistLoop = async (initial: WebSnapshot): Promise<void> => {
+    let next: WebSnapshot | null = initial
+    while (next) {
+      const snapshot = next
+      persistPending = null
+      await writeSnapshotCache(snapshot)
+      next = stopped ? null : persistPending
+    }
+  }
+
+  const startPersist = (snapshot: WebSnapshot): void => {
+    persistInFlight = true
+    const run: Promise<void> = runPersistLoop(snapshot).finally(() => {
+      persistInFlight = false
+      if (persistPromise === run) persistPromise = null
+      if (!stopped && persistPending) {
+        const trailing = persistPending
+        persistPending = null
+        startPersist(trailing)
+      }
+    })
+    persistPromise = run
+    void run
+  }
+
+  const persist = () => {
+    if (stopped || !current) return
+    if (!current.accounts.some(a => a.hasUsage && a.table != null)) return
+    const now = Date.now()
+    if (now - lastPersist < SNAPSHOT_CACHE_THROTTLE_MS) return
+    lastPersist = now
+    const snapshot = current
+    if (persistInFlight) {
+      persistPending = snapshot
+      return
+    }
+    startPersist(snapshot)
   }
 
   const rebuild = () => {
@@ -540,8 +586,15 @@ export function createDataEngine(opts: DataEngineOptions): DataEngine {
       return () => { configSubscribers.delete(onConfig) }
     },
 
+    async drainPersist(): Promise<void> {
+      while (persistPromise) {
+        await persistPromise
+      }
+    },
+
     stop() {
       stopped = true
+      persistPending = null
       stopLoops()
       refreshSummary.stop()
       refreshTable.stop()

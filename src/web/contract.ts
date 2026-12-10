@@ -26,7 +26,7 @@ export { dayKey, mondayDayIndex, systemTimezone, weekStartDayKey } from '../tz'
 export type {
   Config, Account, QuotaSourceConfig, TrayConfig, MenuBarConfig, MenuBarMode, MenuBarDensity,
   MenuBarElement, MenuBarSpacingField,
-  AccountDetectionConfig, DetectedAccountRef, DesktopGraphRange,
+  AccountDetectionConfig, DetectedAccountRef, DesktopGraphRange, DesktopHeaderStyle,
   TrackedAccountRow, TrackedAccountSource,
 } from '../config-schema'
 export type { TrackedAccountCandidate } from '../config-schema'
@@ -42,6 +42,7 @@ export {
   DEFAULT_MENU_BAR_CONFIG,
   DEFAULT_ACCOUNT_DETECTION_CONFIG,
   DESKTOP_GRAPH_RANGES,
+  DESKTOP_HEADER_STYLES,
   generateAccountId,
   pickAccentColor,
   isValidTimezone,
