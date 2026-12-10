@@ -197,3 +197,31 @@ test('runBounded spawns without a shell, ignores stdin and enforces the timeout'
   const timed = await runBounded(slow, [], { env: { PATH: '/usr/bin:/bin' }, cwd: root, timeoutMs: 200 })
   assert.equal(timed.timedOut, true)
 })
+
+test('readAgyQuota bridges T3-managed ACP oauth token via temporary home and cleans it up', async (t) => {
+  __resetAgyCacheForTest()
+  const home = await mkdtemp(join(tmpdir(), 'tokmon-agy-bridge-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const acpDir = join(home, '.t3', 'userdata', 'providers', 'antigravity', 'profile1', 'antigravity-acp')
+  await mkdir(acpDir, { recursive: true })
+  await writeFile(join(acpDir, 'antigravity-oauth-token'), 'oauth-token-bytes')
+
+  let stagedHome = ''
+  let stagedTokenContent = ''
+  const runner: ProcessRunner = async (_cmd, args, opts) => {
+    assert.deepEqual(args, ['usage', '--json'])
+    stagedHome = opts.env.HOME ?? ''
+    assert.notEqual(stagedHome, home)
+    assert.equal(opts.env.AGY_ACP_FORCE_FILE_STORAGE, '1')
+    const { readFile } = await import('node:fs/promises')
+    stagedTokenContent = await readFile(join(stagedHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8')
+    return ok(JSON.stringify(USAGE_OUTPUT))
+  }
+
+  const res = await readAgyQuota(home, { binary: '/bin/agy', runner })
+  assert.equal(res.kind, 'ok')
+  assert.equal(stagedTokenContent, 'oauth-token-bytes')
+  // Temporary staged home must be cleaned up unconditionally.
+  const { existsSync } = await import('node:fs')
+  assert.equal(existsSync(stagedHome), false)
+})

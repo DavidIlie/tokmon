@@ -6,17 +6,15 @@ import { stripBom } from '../_shared/jsonl'
 import { kimiCredentialPath } from './paths'
 
 // Kimi Code has no machine-readable quota command: `/usage` is a TUI panel, and its
-// ACP server (`kimi acp`) does not implement ACP's unstable `quota/status` yet
-// (schema 1.36.0). So this is the same read-only request the CLI's `/usage` makes,
-// with the token the CLI stored. Checked 2026-12-10 against github.com/MoonshotAI/kimi-code:
-// - packages/oauth/src/managed-usage.ts: GET <base>/usages, default base
-//   https://api.kimi.com/coding/v1; `usages.limit_*.used_ratio` (0–1) + `reset_time`.
-// - packages/oauth/src/storage.ts, types.ts: <home>/credentials/kimi-code.json with
-//   access_token and expires_at (epoch seconds). The CLI refreshes and rotates it
-//   under its own lock; Tokmon only reads it and never refreshes it.
-// The token is only ever sent to this fixed host.
-const USAGE_URL = 'https://api.kimi.com/coding/v1/usages'
-const DEFAULT_OAUTH_HOST = 'https://auth.kimi.com'
+// ACP server (`kimi acp`) does not implement ACP's unstable `quota/status` yet.
+// So this is the same read-only request the CLI's `/usage` makes, with the CLI's
+// stored token (read-only, never refreshed) or an explicit KIMI_CODE_API_KEY.
+// Checked 2026-12-10 against github.com/MoonshotAI/kimi-code packages/oauth/src/managed-usage.ts.
+
+const CHINA_BASE_URL = 'https://api.kimi.com/coding/v1'
+const GLOBAL_BASE_URL = 'https://api.kimi.ai/coding/v1'
+const OFFICIAL_BASE_URLS = new Set([CHINA_BASE_URL, GLOBAL_BASE_URL])
+const OFFICIAL_OAUTH_HOSTS = new Set(['https://auth.kimi.com', 'https://auth.kimi.ai'])
 const TIMEOUT_MS = 8_000
 const EXPIRY_MARGIN_MS = 30_000
 
@@ -39,32 +37,40 @@ export function parseCredential(raw: unknown): KimiCredential | null {
   }
 }
 
-async function readCredential(homeDir?: string): Promise<KimiCredential | null> {
+async function readCredential(homeDir?: string, env?: NodeJS.ProcessEnv): Promise<KimiCredential | null> {
   try {
-    return parseCredential(JSON.parse(stripBom(await readFile(kimiCredentialPath(homeDir), 'utf8'))))
+    return parseCredential(JSON.parse(stripBom(await readFile(kimiCredentialPath(homeDir, env), 'utf8'))))
   } catch {
     return null
   }
 }
 
-const sameUrl = (value: string, expected: string) => value.trim().replace(/\/+$/, '').toLowerCase() === expected
+const normalizeUrl = (value: string) => value.trim().replace(/\/+$/, '').toLowerCase()
 
 /**
- * A custom KIMI_CODE_BASE_URL or OAuth host makes the CLI keep its sign-in under a
- * different, scoped credential file and talk to another server, so this read
- * does not apply there.
+ * Resolves the verified official Kimi Code base URL (`api.kimi.com` or `api.kimi.ai`).
+ * Returns null if the user pointed KIMI_CODE_BASE_URL or OAuth host at an unrecognized
+ * third-party endpoint so credentials are never sent off-origin.
  */
+export function resolveOfficialKimiBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const oauthRaw = env.KIMI_CODE_OAUTH_HOST?.trim() || env.KIMI_OAUTH_HOST?.trim()
+  const oauth = oauthRaw ? normalizeUrl(oauthRaw) : null
+  if (oauth && !OFFICIAL_OAUTH_HOSTS.has(oauth)) return null
+  const base = env.KIMI_CODE_BASE_URL?.trim()
+  if (!base) return oauth === 'https://auth.kimi.ai' ? GLOBAL_BASE_URL : CHINA_BASE_URL
+  const normalized = normalizeUrl(base)
+  return OFFICIAL_BASE_URLS.has(normalized) ? normalized : null
+}
+
+/** True when env redirects Kimi Code away from the official kimi.com / kimi.ai hosts. */
 export function customEndpoint(env: NodeJS.ProcessEnv = process.env): boolean {
-  const base = env.KIMI_CODE_BASE_URL
-  const oauth = env.KIMI_CODE_OAUTH_HOST ?? env.KIMI_OAUTH_HOST
-  return (!!base?.trim() && !sameUrl(base, USAGE_URL.replace(/\/usages$/, '')))
-    || (!!oauth?.trim() && !sameUrl(oauth, DEFAULT_OAUTH_HOST))
+  return resolveOfficialKimiBaseUrl(env) === null
 }
 
 function resetIso(value: unknown): string | null {
   if (typeof value === 'string' && value.trim()) {
     const ms = Date.parse(value)
-    return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null
   }
   const n = numberValue(value)
   if (n === undefined || n <= 0) return null
@@ -167,9 +173,23 @@ function countMetrics(payload: any): Metric[] {
   return metrics
 }
 
+const V1_PLAN_NAMES: Record<string, string> = {
+  LEVEL_FREE: 'Adagio',
+  LEVEL_TRIAL: 'Andante',
+  LEVEL_BASIC: 'Moderato',
+  LEVEL_INTERMEDIATE: 'Allegretto',
+  LEVEL_ADVANCED: 'Allegro',
+}
+
 function planName(payload: any): string | null {
-  const level = payload?.user?.membership?.level
-  if (typeof level !== 'string' || !level.trim()) return null
+  const raw = payload?.user?.membership?.level
+  if (typeof raw !== 'string') return null
+  const level = raw.trim()
+  if (!level || level === 'LEVEL_UNSPECIFIED') return null
+  const version = payload?.version
+  if (version === undefined || version === null || version === 'GOODS_VERSION_V1') {
+    if (level in V1_PLAN_NAMES) return V1_PLAN_NAMES[level]
+  }
   const name = level.replace(/^LEVEL_/, '').toLowerCase().replace(/_/g, ' ')
   return name ? name.replace(/\b\w/g, c => c.toUpperCase()) : null
 }
@@ -192,27 +212,49 @@ export interface KimiQuotaDeps {
 
 export async function kimiBilling(account: Account, deps: KimiQuotaDeps = {}): Promise<BillingResult> {
   const fail = (error: string): BillingResult => ({ plan: null, metrics: [], error })
-  if (account.homeDir === undefined && customEndpoint(deps.env ?? process.env)) {
-    return fail('Kimi Code quota is only read for the default kimi.com endpoint')
+  const env = deps.env ?? process.env
+  const baseUrl = account.homeDir === undefined ? resolveOfficialKimiBaseUrl(env) : CHINA_BASE_URL
+  if (!baseUrl) {
+    return fail('Kimi Code quota is only read for official kimi.com / kimi.ai endpoints')
   }
-  const credential = await readCredential(account.homeDir)
-  if (!credential) return fail('Not signed in — run `kimi` and use /login')
-  if (credential.revoked) return fail('Kimi Code sign-in was revoked — run `kimi` and use /login')
+
   const now = (deps.now ?? Date.now)()
-  // The CLI refreshes its short-lived token while it runs; an expired one is left for it.
-  if (credential.expiresAtMs !== null && credential.expiresAtMs - EXPIRY_MARGIN_MS <= now) {
+  // Unscoped `credentials/kimi-code.json` is China-host scoped; never send it to api.kimi.ai.
+  const credential = baseUrl === CHINA_BASE_URL ? await readCredential(account.homeDir, env) : null
+  const apiKey = account.homeDir === undefined ? env.KIMI_CODE_API_KEY?.trim() || null : null
+
+  let token: string | null = null
+  let authSource: 'oauth' | 'apikey' = 'oauth'
+  if (credential && !credential.revoked && (credential.expiresAtMs === null || credential.expiresAtMs - EXPIRY_MARGIN_MS > now)) {
+    token = credential.accessToken
+    authSource = 'oauth'
+  } else if (apiKey) {
+    token = apiKey
+    authSource = 'apikey'
+  } else if (credential?.revoked) {
+    return fail('Kimi Code sign-in was revoked — run `kimi` and use /login')
+  } else if (credential) {
     return fail('Kimi Code sign-in expired — open `kimi` to refresh it')
+  } else {
+    return fail('Not signed in — run `kimi` and use /login (or set KIMI_CODE_API_KEY)')
   }
+
   try {
-    const res = await (deps.fetch ?? fetch)(USAGE_URL, {
+    const res = await (deps.fetch ?? fetch)(`${baseUrl}/usages`, {
       headers: {
-        Authorization: `Bearer ${credential.accessToken}`,
+        Authorization: `Bearer ${token}`,
         Accept: 'application/json',
         'User-Agent': 'tokmon',
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
-    if (res.status === 401 || res.status === 403) return fail('Kimi Code sign-in was rejected — open `kimi` to refresh it')
+    if (res.status === 401 || res.status === 403) {
+      return fail(authSource === 'apikey'
+        ? 'KIMI_CODE_API_KEY was rejected — check your Kimi Code API key'
+        : 'Kimi Code sign-in was rejected — open `kimi` to refresh it')
+    }
+    if (res.status === 429) return fail('Kimi Code usage rate-limited — retrying next poll')
     if (!res.ok) return fail(`Kimi Code usage HTTP ${res.status}`)
     const { plan, metrics } = parseKimiUsages(await readJson<unknown>(res))
     return { plan, metrics, error: metrics.length > 0 ? null : 'Kimi Code reported no usage limits' }

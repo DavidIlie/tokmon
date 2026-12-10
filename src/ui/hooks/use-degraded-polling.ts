@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchPeak, type PeakStatus } from '../../peak'
-import { PROVIDERS, type Account, type ProviderId } from '../../providers'
+import { accountCapabilities, PROVIDERS, type Account, type ProviderId } from '../../providers'
 import { coalesceTables } from '../../providers/usage-core'
+import { collectSummary, collectTable } from '../../web/usage-runner'
 import { loadSeedSnapshot } from '../../client/seed-cache'
 import { upsert } from '../app.logic'
 import type { AccountStats } from '../../stats'
@@ -17,7 +18,7 @@ function failureMessage(scope: string, failures: PromiseRejectedResult[]): Error
 }
 
 function usageProviders(accounts: Account[]): ProviderId[] {
-  return [...new Set(accounts.filter(account => account.quotaSource?.kind !== 'cliproxy' && PROVIDERS[account.providerId].hasUsage).map(account => account.providerId))]
+  return [...new Set(accounts.filter(account => accountCapabilities(account, PROVIDERS[account.providerId]).hasTable).map(account => account.providerId))]
 }
 
 /**
@@ -136,15 +137,11 @@ export function useDegradedPolling({
     if (summaryFlightRef.current) return summaryFlightRef.current
     const epoch = epochRef.current
     const task = (async () => {
-      const targets = accountsRef.current.filter(account => {
-        const provider = PROVIDERS[account.providerId]
-        return account.quotaSource?.kind !== 'cliproxy' && provider.hasUsage && provider.fetchSummary
-      })
+      const targets = accountsRef.current.filter(account =>
+        accountCapabilities(account, PROVIDERS[account.providerId]).hasSummary)
       const settled = await Promise.allSettled(targets.map(async account => {
-        const fetchSummary = PROVIDERS[account.providerId].fetchSummary
-        if (!fetchSummary) return
-        const dashboard = await withTimeout(fetchSummary(account, tz))
-        if (epoch === epochRef.current) setStats(prev => upsert(prev, account, { dashboard }))
+        const dashboard = await withTimeout(collectSummary(account, tz))
+        if (dashboard && epoch === epochRef.current) setStats(prev => upsert(prev, account, { dashboard }))
       }))
       if (epoch !== epochRef.current) return
       setUpdated(new Date())
@@ -164,7 +161,7 @@ export function useDegradedPolling({
     const task = (async () => {
       const targets = accountsRef.current.filter(account => {
         const provider = PROVIDERS[account.providerId]
-        return !account.usageOnly && provider.hasBilling && provider.fetchBilling
+        return accountCapabilities(account, provider).hasBilling && !!provider.fetchBilling
       })
       const settled = await Promise.allSettled(targets.map(async account => {
         const fetchBilling = PROVIDERS[account.providerId].fetchBilling
@@ -201,15 +198,13 @@ export function useDegradedPolling({
     const existing = tableFlightsRef.current.get(providerId)
     if (existing) return existing
     const epoch = epochRef.current
-    const targets = accountsRef.current.filter(account => account.quotaSource?.kind !== 'cliproxy' && account.providerId === providerId)
-    if (targets.length === 0 || !PROVIDERS[providerId].hasUsage) return Promise.resolve()
+    const targets = accountsRef.current.filter(account =>
+      account.providerId === providerId && accountCapabilities(account, PROVIDERS[account.providerId]).hasTable)
+    if (targets.length === 0) return Promise.resolve()
 
     setLoadingTables(prev => new Set(prev).add(providerId))
     const task = (async () => {
-      const settled = await Promise.allSettled(targets.map(async account => {
-        const fetchTable = PROVIDERS[account.providerId].fetchTable
-        return fetchTable ? withTimeout(fetchTable(account, tz)) : null
-      }))
+      const settled = await Promise.allSettled(targets.map(account => withTimeout(collectTable(account, tz))))
       if (epoch !== epochRef.current) return
       const valid = settled.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])
       if (valid.length > 0) {

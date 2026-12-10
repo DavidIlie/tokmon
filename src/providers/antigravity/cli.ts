@@ -1,10 +1,19 @@
-import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { chmod, copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import type { Metric } from '../types'
-import { antigravityCliDir } from './paths'
+import {
+  envValue,
+  resolveBinary,
+  runBounded,
+  type ProcessResult,
+  type ProcessRunner,
+} from '../_shared/binary'
+import { antigravityAcpTokenPaths, antigravityCliDir } from './paths'
 import { parseUsageReport, quotaGroupsToMetrics } from './quota'
+
+export { runBounded, type ProcessResult, type ProcessRunner }
 
 /** The first agy release with the `usage` subcommand (2026-12-02). */
 export const AGY_USAGE_MIN_VERSION = '1.5.22'
@@ -12,8 +21,6 @@ export const AGY_UPDATE_MESSAGE = `Update agy to ${AGY_USAGE_MIN_VERSION}+ (run:
 export const AGY_SIGN_IN_MESSAGE = 'Not signed in — run agy to sign in'
 
 const USAGE_TIMEOUT_MS = 30_000
-const MAX_STDOUT_BYTES = 256 * 1024
-const MAX_STDERR_BYTES = 16 * 1024
 // `agy usage` boots the CLI runtime; one read per minute per home is plenty
 // even when several clients ask at once.
 const RESULT_TTL_MS = 60_000
@@ -38,23 +45,6 @@ const REMOVED_ENV_KEYS = new Set([
   'CHROME_CRASHPAD_PIPE_NAME',
 ])
 
-function isExecutableFile(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false
-    accessSync(path, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  if (process.platform !== 'win32') return env[name]?.trim() || undefined
-  // Windows environment keys are case-insensitive.
-  const key = Object.keys(env).reverse().find(k => k.toUpperCase() === name)
-  return key === undefined ? undefined : env[key]?.trim() || undefined
-}
-
 /**
  * Locates the official `agy` CLI without a shell: `ANTIGRAVITY_CLI_PATH`
  * (same override CodexBar honours), then PATH, then the locations the
@@ -62,20 +52,9 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
  * launcher and would open a window.
  */
 export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | null {
-  const override = envValue(env, 'ANTIGRAVITY_CLI_PATH')
-  if (override) return isAbsolute(override) && isExecutableFile(override) ? override : null
   const windows = process.platform === 'win32'
-  const names = windows ? ['agy.exe'] : ['agy']
-  for (const dir of (envValue(env, 'PATH') ?? '').split(delimiter)) {
-    const clean = dir.trim().replace(/^"(.*)"$/, '$1')
-    if (!clean || !isAbsolute(clean)) continue
-    for (const name of names) {
-      const candidate = join(clean, name)
-      if (isExecutableFile(candidate)) return candidate
-    }
-  }
   const profile = windows ? (envValue(env, 'USERPROFILE') ?? home) : (envValue(env, 'HOME') ?? home)
-  const wellKnown = windows
+  const wellKnownPaths = windows
     ? [
       join(envValue(env, 'LOCALAPPDATA') ?? join(profile, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'),
       join(profile, '.local', 'bin', 'agy.exe'),
@@ -88,7 +67,14 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, home = ho
         ? ['/Applications/Gemini.app/Contents/Helpers/agy', join(profile, 'Applications', 'Gemini.app', 'Contents', 'Helpers', 'agy')]
         : []),
     ]
-  return wellKnown.find(isExecutableFile) ?? null
+  return resolveBinary({
+    names: ['agy'],
+    envOverride: 'ANTIGRAVITY_CLI_PATH',
+    wellKnownPaths,
+    windowsExts: ['.exe'],
+    env,
+    home,
+  })
 }
 
 /** Bundled Python in agy may look for CA certificates at paths absent on this distro. */
@@ -129,62 +115,6 @@ export function agyUsageEnvironment(base: NodeJS.ProcessEnv, homeDir?: string): 
   return env
 }
 
-export interface ProcessResult {
-  code: number | null
-  stdout: string
-  stderr: string
-  timedOut: boolean
-  spawnError: boolean
-}
-
-export type ProcessRunner = (command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number }) => Promise<ProcessResult>
-
-/** Runs without a shell, stdin ignored, output bounded, killed on timeout. */
-export const runBounded: ProcessRunner = (command, args, options) => new Promise(resolve => {
-  let stdout = ''
-  let stderr = ''
-  let stdoutBytes = 0
-  let stderrBytes = 0
-  let timedOut = false
-  let settled = false
-  const finish = (result: ProcessResult) => {
-    if (settled) return
-    settled = true
-    clearTimeout(timer)
-    resolve(result)
-  }
-  let child: ReturnType<typeof spawn>
-  try {
-    child = spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
-      windowsHide: true,
-    })
-  } catch {
-    resolve({ code: null, stdout: '', stderr: '', timedOut: false, spawnError: true })
-    return
-  }
-  const timer = setTimeout(() => {
-    timedOut = true
-    child.kill('SIGKILL')
-  }, options.timeoutMs)
-  timer.unref?.()
-  child.stdout?.on('data', (chunk: Buffer) => {
-    stdoutBytes += chunk.length
-    if (stdoutBytes > MAX_STDOUT_BYTES) { child.kill('SIGKILL'); return }
-    stdout += chunk.toString('utf8')
-  })
-  child.stderr?.on('data', (chunk: Buffer) => {
-    if (stderrBytes >= MAX_STDERR_BYTES) return
-    stderrBytes += chunk.length
-    stderr += chunk.toString('utf8').slice(0, MAX_STDERR_BYTES)
-  })
-  child.on('error', () => finish({ code: null, stdout, stderr, timedOut, spawnError: true }))
-  child.on('close', code => finish({ code, stdout, stderr, timedOut, spawnError: false }))
-})
-
 export type AgyQuotaResult =
   | { kind: 'ok'; metrics: Metric[] }
   /** agy is not installed or has never been run for this home. */
@@ -206,6 +136,10 @@ export function agyOutputToResult(result: ProcessResult): AgyQuotaResult {
   if (result.code !== 0 || result.timedOut || result.spawnError) return { kind: 'error', error: classifyAgyFailure(result) }
   const parsed = parseUsageReport(result.stdout)
   if (!parsed.ok) {
+    // Some builds exit 0 while printing a sign-in prompt or error message.
+    if (/please sign in|not signed in|sign in to view|login required/i.test(`${result.stderr}\n${result.stdout}`)) {
+      return { kind: 'error', error: AGY_SIGN_IN_MESSAGE }
+    }
     return { kind: 'error', error: parsed.reason === 'empty' ? 'agy reported no quota' : 'Unexpected agy usage output' }
   }
   const metrics = quotaGroupsToMetrics(parsed.groups)
@@ -226,22 +160,77 @@ export interface AgyQuotaOptions {
   now?: () => number
 }
 
+/**
+ * Stages a read-only copy of an ACP profile's `antigravity-oauth-token` into a
+ * private temporary HOME (0o700 dir, 0o600 token), runs `agy usage --json`, and
+ * removes the temporary directory unconditionally. Never mutates the live profile.
+ */
+async function readAgyQuotaWithStagedToken(
+  binary: string,
+  tokenPath: string,
+  env: NodeJS.ProcessEnv,
+  runner: ProcessRunner,
+): Promise<AgyQuotaResult> {
+  const stageHome = await mkdtemp(join(tmpdir(), 'tokmon-agy-'))
+  try {
+    await chmod(stageHome, 0o700).catch(() => {})
+    const cliDir = join(stageHome, '.gemini', 'antigravity-cli')
+    await mkdir(cliDir, { recursive: true, mode: 0o700 })
+    const stagedToken = join(cliDir, 'antigravity-oauth-token')
+    await copyFile(tokenPath, stagedToken)
+    await chmod(stagedToken, 0o600).catch(() => {})
+    const res = await runner(binary, ['usage', '--json'], {
+      env: agyUsageEnvironment(env, stageHome),
+      cwd: stageHome,
+      timeoutMs: USAGE_TIMEOUT_MS,
+    })
+    return agyOutputToResult(res)
+  } catch {
+    return { kind: 'error', error: 'Could not run agy' }
+  } finally {
+    await rm(stageHome, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
 /** Reads quota through the official `agy usage --json` (agy 1.5.22+). */
 export async function readAgyQuota(homeDir?: string, options: AgyQuotaOptions = {}): Promise<AgyQuotaResult> {
   const env = options.env ?? process.env
   const binary = options.binary === undefined ? resolveAgyBinary(env) : options.binary
   if (!binary) return { kind: 'absent' }
-  // agy creates this directory on first run; without it there is no sign-in to read.
-  if (!existsSync(antigravityCliDir(homeDir))) return { kind: 'absent' }
+  const hasCliDir = existsSync(antigravityCliDir(homeDir))
+  const acpTokens = await antigravityAcpTokenPaths(homeDir, env)
+  if (!hasCliDir && acpTokens.length === 0) return { kind: 'absent' }
+
   const now = options.now?.() ?? Date.now()
-  const key = `${binary}\0${homeDir ?? ''}`
+  const key = `${binary}\0${homeDir ?? ''}\0${hasCliDir ? '1' : '0'}\0${acpTokens[0] ?? ''}`
   const cached = cache.get(key)
   if (cached && now - cached.at < RESULT_TTL_MS) return cached.result
-  const result = (options.runner ?? runBounded)(binary, ['usage', '--json'], {
-    env: agyUsageEnvironment(env, homeDir),
-    cwd: homeDir ?? homedir(),
-    timeoutMs: USAGE_TIMEOUT_MS,
-  }).then(agyOutputToResult, (): AgyQuotaResult => ({ kind: 'error', error: 'Could not run agy' }))
+
+  const runner = options.runner ?? runBounded
+  const run = async (): Promise<AgyQuotaResult> => {
+    let primary: AgyQuotaResult = { kind: 'absent' }
+    if (hasCliDir) {
+      primary = await runner(binary, ['usage', '--json'], {
+        env: agyUsageEnvironment(env, homeDir),
+        cwd: homeDir ?? homedir(),
+        timeoutMs: USAGE_TIMEOUT_MS,
+      }).then(agyOutputToResult, (): AgyQuotaResult => ({ kind: 'error', error: 'Could not run agy' }))
+      if (primary.kind === 'ok') return primary
+    }
+
+    // If the standalone CLI isn't signed in (or absent), try discovered ACP
+    // profile tokens (e.g. T3 Code's managed `antigravity-acp` profiles).
+    if (acpTokens.length > 0 && (primary.kind === 'absent' || primary.error === AGY_SIGN_IN_MESSAGE)) {
+      for (const tokenPath of acpTokens) {
+        const bridged = await readAgyQuotaWithStagedToken(binary, tokenPath, env, runner)
+        if (bridged.kind === 'ok') return bridged
+        if (primary.kind === 'absent') primary = bridged
+      }
+    }
+    return primary
+  }
+
+  const result = run()
   cache.set(key, { at: now, result })
   return result
 }

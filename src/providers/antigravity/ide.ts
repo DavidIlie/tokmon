@@ -1,5 +1,5 @@
 import { readJson } from '../../http'
-import { runSqlite, sqliteStatusMessage, type SqliteStatus } from '../cursor/sqlite'
+import { runSqlite, type SqliteStatus } from '../_shared/sqlite'
 import type { Metric } from '../types'
 import { bytesAt, numberAt, tryReadFields } from './proto'
 import { parseQuotaSummaryResponse, quotaGroupsToMetrics } from './quota'
@@ -19,9 +19,9 @@ export const IDE_EXPIRED_MESSAGE = 'Antigravity sign-in expired — open Antigra
 
 const PROD = 'https://cloudcode-pa.googleapis.com'
 const DAILY = 'https://daily-cloudcode-pa.googleapis.com'
-// The IDE's own loadCodeAssist request carries ideType ANTIGRAVITY; that
-// metadata selects the Antigravity quota pool rather than Gemini CLI's.
-const USER_AGENT = 'agy'
+// Honest client identification; `ideType: 'ANTIGRAVITY'` in the request body
+// selects the Antigravity quota pool rather than Gemini CLI's.
+const USER_AGENT = 'tokmon'
 const CLIENT_METADATA = { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' }
 
 // Internal/placeholder models Antigravity lists but never meters for users.
@@ -84,7 +84,13 @@ export async function readIdeOAuthToken(db: string): Promise<{ token: IdeToken |
 }
 
 export function ideSqliteError(status: SqliteStatus): string {
-  return status === 'ok' ? 'Not signed in — open Antigravity' : sqliteStatusMessage(status).replace(/Cursor/g, 'Antigravity')
+  switch (status) {
+    case 'ok': return 'Not signed in — open Antigravity'
+    case 'missing': return 'Antigravity data not found — open Antigravity'
+    case 'old': return 'Antigravity DB unreadable'
+    case 'locked': return 'Antigravity DB busy — retrying next poll'
+    default: return 'Antigravity data unavailable'
+  }
 }
 
 type Post = { ok: true; json: any } | { ok: false; status: 'auth' | 'denied' | 'error' }
@@ -209,8 +215,8 @@ export async function fetchIdeQuota(token: IdeToken, nowMs = Date.now()): Promis
     : typeof loadData?.cloudaicompanionProject?.id === 'string' ? loadData.cloudaicompanionProject.id.trim() || null : null
   const body = project ? { project } : {}
 
-  // 1. The grouped 5-hour/weekly summary that `agy usage` and the IDE render.
-  const summary = await post([DAILY, PROD], '/v1internal:retrieveUserQuotaSummary', accessToken, body)
+  // 1. The grouped 5-hour/weekly summary that `agy usage` and the IDE render (production first).
+  const summary = await post([PROD, DAILY], '/v1internal:retrieveUserQuotaSummary', accessToken, body)
   if (!summary.ok && summary.status === 'auth') return { ok: false, plan, error: IDE_EXPIRED_MESSAGE }
   if (summary.ok) {
     const metrics = quotaGroupsToMetrics(parseQuotaSummaryResponse(summary.json))

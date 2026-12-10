@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
-import { type Config, type DetectedAccountRef, expandHome, slugify } from './config'
+import { type Config, type DetectedAccountRef, envDir, expandHome, slugify } from './config'
 import { PROVIDER_ORDER, PROVIDERS } from './providers'
 import { readClaudeIdentity } from './providers/claude/identity'
 import { isClaudeSessionFile } from './providers/claude/usage'
@@ -46,13 +46,18 @@ function discoveredId(providerId: ProviderId, homeDir: string): string {
   return `${providerId}_${label}_${stableHash(resolve(homeDir))}`
 }
 
+const MAX_CLAUDE_DISCOVERY_DIRS = 64
+
 // Synchronous on purpose: buildAccounts is called from a React useMemo in the
-// TUI, so this shares detectClaude's predicate but not its async walker.
+// TUI, so this shares detectClaude's predicate with a directory cap to avoid
+// stalling renders on deep trees.
 function containsClaudeSession(root: string): boolean {
   if (!existsSync(root)) return false
   const pending = [root]
-  while (pending.length > 0) {
+  let visited = 0
+  while (pending.length > 0 && visited < MAX_CLAUDE_DISCOVERY_DIRS) {
     const current = pending.pop()!
+    visited++
     try {
       for (const entry of readdirSync(current, { withFileTypes: true })) {
         if (entry.isFile() && isClaudeSessionFile(entry.name)) return true
@@ -135,10 +140,15 @@ function discoverClaudeAccounts(): DiscoveredAccount[] {
   return out
 }
 
-function discoverCodexAccounts(): DiscoveredAccount[] {
+function discoverCodexAccounts(defaultTracked: boolean): DiscoveredAccount[] {
   const provider = PROVIDERS.codex
+  // When CODEX_HOME points at an alternate home (e.g. ~/.codex-work) and the
+  // default Codex account is tracked, that default account already reads its
+  // sessions; skip auto-discovering it separately so usage is not double-counted.
+  const defaultEnvHome = defaultTracked ? envDir('CODEX_HOME') : undefined
   const out: DiscoveredAccount[] = []
   for (const homeDir of candidateAlternateHomes('codex')) {
+    if (defaultEnvHome && resolve(homeDir) === resolve(defaultEnvHome)) continue
     if (!hasCodexAuth(homeDir)) continue
     out.push({
       id: discoveredId('codex', homeDir),
@@ -152,9 +162,9 @@ function discoverCodexAccounts(): DiscoveredAccount[] {
   return out
 }
 
-function discoverProviderAccounts(providerId: ProviderId): DiscoveredAccount[] {
+function discoverProviderAccounts(providerId: ProviderId, defaultTracked: boolean): DiscoveredAccount[] {
   if (providerId === 'claude') return discoverClaudeAccounts()
-  if (providerId === 'codex') return discoverCodexAccounts()
+  if (providerId === 'codex') return discoverCodexAccounts(defaultTracked)
   return []
 }
 
@@ -238,7 +248,9 @@ export function collectAccounts(config: Config, detected: ProviderId[]): Collect
           add({ id: pid, providerId: pid, name: provider.name, color: provider.color, homeDir: undefined, source: 'auto' })
         }
       }
-      for (const account of discoverProviderAccounts(pid)) {
+      const defaultHomeKey = accountHomeKey(pid)
+      const defaultTracked = configuredHomes.has(defaultHomeKey) || (detected.includes(pid) && !excludedKeys.has(defaultHomeKey))
+      for (const account of discoverProviderAccounts(pid, defaultTracked)) {
         const homeKey = accountHomeKey(account.providerId, account.homeDir)
         if (configuredHomes.has(homeKey)) continue
         if (excludedKeys.has(homeKey)) { noteSuppressed(homeKey); continue }

@@ -4,7 +4,7 @@ import type { DashboardData, TableData } from '../../types'
 import { type Entry, summarize, tabulate, finitePositive, dashboardSince, tableSince, collectSessionFiles, loadCachedEntries } from '../usage-core'
 import { stripBom } from '../_shared/jsonl'
 import { EPOCH_SECONDS_BOUNDARY, timestampMs } from '../_shared/time'
-import { runSqlite } from '../cursor/sqlite'
+import { runSqlite } from '../_shared/sqlite'
 import { isDirectory, legacyMessageDir, opencodeDataRoots, opencodeDatabases } from './paths'
 
 export { detectOpencode, opencodeDbPaths } from './paths'

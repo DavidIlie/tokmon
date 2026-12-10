@@ -1,5 +1,5 @@
 import { cliProxyBilling } from '../cliproxy'
-import { PROVIDER_META } from '../../config-schema'
+import { PROVIDER_META } from '../../provider-meta'
 import type { Provider } from '../types'
 import { detectClaude, claudeDashboard, claudeTable } from './usage'
 import { claudeBilling } from './billing'

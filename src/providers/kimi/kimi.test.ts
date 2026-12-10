@@ -127,7 +127,7 @@ test('older /usages payload: string counts and windowed limits', () => {
     usage: { limit: '100', remaining: '75', resetTime: '2026-12-14T00:00:00Z' },
     limits: [{ window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' }, detail: { limit: '50', used: '10', resetTime: '2026-12-10T15:00:00Z' } }],
   })
-  assert.equal(plan, 'Intermediate')
+  assert.equal(plan, 'Allegretto')
   assert.deepEqual(metrics.map(m => [m.label, m.role, m.used, m.primary ?? false]), [
     ['5-hour', 'session', 20, true],
     ['Weekly', 'weekly', 25, false],
@@ -174,4 +174,71 @@ test('billing reads the stored token, never refreshes, and only calls api.kimi.c
 
   const rejected = (async () => new Response('', { status: 401 })) as unknown as typeof fetch
   assert.match((await kimiBilling(account(home), { fetch: rejected, now })).error ?? '', /rejected/)
+
+  const rateLimited = (async () => new Response('', { status: 429 })) as unknown as typeof fetch
+  assert.match((await kimiBilling(account(home), { fetch: rateLimited, now })).error ?? '', /rate-limited/)
+})
+
+test('legacy ~/.kimi StatusUpdate wire logs and same-millisecond calls are both counted', async (t) => {
+  const home = await tempHome(t)
+  const legacyDir = join(home, '.kimi/sessions/grp1/sess1')
+  const modernDir = join(home, '.kimi-code/sessions/ws1/sess2/agents/main')
+  await mkdir(legacyDir, { recursive: true })
+  await mkdir(modernDir, { recursive: true })
+  const tsMs = Date.now() - 60_000
+  const tsSec = Math.floor(tsMs / 1000)
+  await writeFile(join(legacyDir, 'wire.jsonl'), [
+    JSON.stringify({
+      timestamp: tsSec,
+      message: {
+        type: 'StatusUpdate',
+        payload: {
+          message_id: 'legacy-m1',
+          model: 'kimi-for-coding',
+          token_usage: { input_other: 1000, output: 200, input_cache_read: 500, input_cache_creation: 100 },
+        },
+      },
+    }),
+  ].join('\n') + '\n')
+  // Two identical calls at the exact same millisecond without a request id must both survive.
+  await writeFile(join(modernDir, 'wire.jsonl'), [
+    JSON.stringify({ type: 'usage.record', time: tsMs, model: 'kimi-code/k3', usage: { inputOther: 500, output: 100, inputCacheRead: 0, inputCacheCreation: 0 } }),
+    JSON.stringify({ type: 'usage.record', time: tsMs, model: 'kimi-code/k3', usage: { inputOther: 500, output: 100, inputCacheRead: 0, inputCacheCreation: 0 } }),
+  ].join('\n') + '\n')
+
+  const table = await kimiTable('UTC', home)
+  const totalInput = table.daily.reduce((sum, r) => sum + r.input, 0)
+  const totalOutput = table.daily.reduce((sum, r) => sum + r.output, 0)
+  assert.equal(totalInput, 2000)
+  assert.equal(totalOutput, 400)
+})
+
+test('KIMI_CODE_API_KEY and international api.kimi.ai host are supported for the default account', async () => {
+  const seenUrls: string[] = []
+  const seenAuth: string[] = []
+  const fakeFetch = (async (url: string, init: RequestInit) => {
+    seenUrls.push(url)
+    seenAuth.push((init.headers as Record<string, string>).Authorization)
+    assert.equal(init.redirect, 'error')
+    return new Response(JSON.stringify({
+      version: 'GOODS_VERSION_V1',
+      user: { membership: { level: 'LEVEL_ADVANCED' } },
+      usages: { limit_5h: { used_ratio: 0.25 } },
+    }), { headers: { 'content-type': 'application/json' } })
+  }) as unknown as typeof fetch
+
+  const defaultAccount = { id: 'kimi', providerId: 'kimi' as const, name: 'Kimi', color: 'cyanBright' }
+  const res = await kimiBilling(defaultAccount, {
+    fetch: fakeFetch,
+    env: {
+      KIMI_CODE_HOME: join(tmpdir(), 'nonexistent-kimi-home-for-test'),
+      KIMI_CODE_API_KEY: 'kimi-test-key-fixture',
+      KIMI_CODE_BASE_URL: 'https://api.kimi.ai/coding/v1',
+    },
+  })
+  assert.equal(res.error, null)
+  assert.equal(res.plan, 'Allegro')
+  assert.equal(res.metrics[0].used, 25)
+  assert.equal(seenUrls[0], 'https://api.kimi.ai/coding/v1/usages')
+  assert.equal(seenAuth[0], 'Bearer kimi-test-key-fixture')
 })

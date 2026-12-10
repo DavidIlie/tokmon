@@ -1,7 +1,7 @@
 import type { Account, BillingResult } from '../types'
 import { readAgyQuota, type AgyQuotaOptions } from './cli'
 import { fetchIdeQuota, ideSqliteError, readIdeOAuthToken } from './ide'
-import { antigravityCliDir, antigravityConversationDirs, antigravityStateDb, exists } from './paths'
+import { antigravityAcpTokenPaths, antigravityCliDir, antigravityConversationDirs, antigravityStateDb, exists } from './paths'
 
 export { antigravityStateDb } from './paths'
 
@@ -12,6 +12,7 @@ export { antigravityStateDb } from './paths'
 export async function detectAntigravity(homeDir?: string): Promise<boolean> {
   if (await exists(await antigravityStateDb(homeDir))) return true
   if (await exists(antigravityCliDir(homeDir))) return true
+  if ((await antigravityAcpTokenPaths(homeDir)).length > 0) return true
   return (await antigravityConversationDirs(homeDir)).length > 0
 }
 

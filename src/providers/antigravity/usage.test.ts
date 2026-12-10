@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { antigravityConversationDirs, antigravityAcpTokenPaths } from './paths'
 import { antigravityRate, antigravityRateModel } from './pricing'
 import { bytesField, message, timestamp, varintField } from './proto.test-helpers'
 import { __setSqliteForTest, antigravityTable, conversationEntries, normalizeModelName, readConversationDb } from './usage'
@@ -10,14 +11,16 @@ import { __setSqliteForTest, antigravityTable, conversationEntries, normalizeMod
 const T1 = Date.parse('2026-12-07T10:00:00Z') / 1000
 const T2 = Date.parse('2026-12-07T11:00:00Z') / 1000
 
-function usage(opts: { modelId?: number; uncached?: number; output?: number; cached?: number; reasoning?: number; responseId?: string }): Buffer {
+function usage(opts: { modelId?: number; uncached?: number; output?: number; cached?: number; reasoning?: number; responseId?: string; requestId?: string; callId?: string }): Buffer {
   return message(
     ...(opts.modelId ? [varintField(1, opts.modelId)] : []),
     ...(opts.uncached ? [varintField(2, opts.uncached)] : []),
     ...(opts.output ? [varintField(3, opts.output)] : []),
     ...(opts.cached ? [varintField(5, opts.cached)] : []),
     ...(opts.reasoning ? [varintField(9, opts.reasoning)] : []),
+    ...(opts.callId ? [bytesField(7, opts.callId)] : []),
     ...(opts.responseId ? [bytesField(11, opts.responseId)] : []),
+    ...(opts.requestId ? [bytesField(12, opts.requestId)] : []),
   )
 }
 
@@ -155,4 +158,38 @@ test('an unreadable store is not re-read every poll; a locked one is', async (t)
   await assert.rejects(readConversationDb(db))
   await assert.rejects(readConversationDb(db))
   assert.equal(reads, 2)
+})
+
+test('union-find merges two previously distinct groups when a later row bridges both keys', () => {
+  const entries = conversationEntries({
+    generations: [
+      { idx: 1, data: generation(1532, usage({ uncached: 100, output: 10, responseId: 'resp-a' }), T1, 'Gemini 4 Neon') },
+      { idx: 2, data: generation(1532, usage({ uncached: 200, output: 20, requestId: 'req-b' }), T2, 'Gemini 4 Neon') },
+      { idx: 3, data: generation(1532, usage({ uncached: 300, output: 30, responseId: 'resp-a', requestId: 'req-b' }), T2, 'Gemini 4 Neon') },
+    ],
+    steps: [],
+    trajectories: [],
+  }, 'bridge-test', T2 * 1000)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].input, 300)
+  assert.equal(entries[0].output, 30)
+  assert.equal(entries[0].id, 'antigravity:11:resp-a')
+})
+
+test('discovers T3-managed antigravity-acp profiles and standalone ~/.gemini/antigravity-acp', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tokmon-agy-t3-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const t3Conv = join(home, '.t3', 'userdata', 'providers', 'antigravity', 'abc123', 'antigravity-acp', 'conversations')
+  const t3Token = join(home, '.t3', 'userdata', 'providers', 'antigravity', 'abc123', 'antigravity-acp', 'antigravity-oauth-token')
+  const standaloneAcp = join(home, '.gemini', 'antigravity-acp', 'conversations')
+  await mkdir(t3Conv, { recursive: true })
+  await mkdir(standaloneAcp, { recursive: true })
+  await writeFile(t3Token, 'token-data')
+
+  const dirs = await antigravityConversationDirs(home, {})
+  assert.ok(dirs.includes(t3Conv), `expected ${t3Conv} in ${dirs}`)
+  assert.ok(dirs.includes(standaloneAcp), `expected ${standaloneAcp} in ${dirs}`)
+
+  const tokens = await antigravityAcpTokenPaths(home, {})
+  assert.deepEqual(tokens, [t3Token])
 })

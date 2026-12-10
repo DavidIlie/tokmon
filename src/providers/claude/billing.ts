@@ -487,6 +487,14 @@ export function resetCreditCount(block: unknown, nowMs = Date.now()): number | n
 }
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
+// Remember tokens whose account rejects `?cedar_ember=1` with 400 so we don't
+// double-request on every billing poll.
+const noCedarEmberTokens = new Set<string>()
+const MAX_NO_CEDAR_TOKENS = 128
+
+function tokenHash(token: string): string {
+  return createHash('sha256').update(token).digest('hex').slice(0, 16)
+}
 
 function usageRequest(token: string, url: string): Promise<Response> {
   return fetch(url, {
@@ -502,13 +510,20 @@ function usageRequest(token: string, url: string): Promise<Response> {
 
 // `cedar_ember=1` adds the reset-credit inventory, the same read Claude Code's
 // /usage makes. An account the server will not answer that for gets one retry
-// without it; a token missing the profile scope fails either way.
+// without it and is memoized per token; a token missing the profile scope fails either way.
 async function fetchUsage(token: string): Promise<Response> {
+  const hash = tokenHash(token)
+  if (noCedarEmberTokens.has(hash)) return usageRequest(token, USAGE_URL)
   const res = await usageRequest(token, `${USAGE_URL}?cedar_ember=1`)
   if (res.status !== 400 && res.status !== 403) return res
   const body = await res.text().catch(() => '')
   if (res.status === 403 && body.includes('user:profile')) return new Response(body, { status: 403 })
-  return usageRequest(token, USAGE_URL)
+  const retry = await usageRequest(token, USAGE_URL)
+  if (retry.ok && res.status === 400) {
+    if (noCedarEmberTokens.size >= MAX_NO_CEDAR_TOKENS) noCedarEmberTokens.clear()
+    noCedarEmberTokens.add(hash)
+  }
+  return retry
 }
 
 export async function claudeBilling(account: Account): Promise<BillingResult> {

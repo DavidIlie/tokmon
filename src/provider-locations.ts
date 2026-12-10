@@ -8,11 +8,11 @@ import { copilotSessionStateDir } from './providers/copilot/usage'
 import { piSessionsDir } from './providers/pi/usage'
 import { opencodeDbPaths } from './providers/opencode/usage'
 import { antigravityStateDb } from './providers/antigravity/billing'
-import { antigravityCliDir, antigravityDataRoots } from './providers/antigravity/paths'
+import { antigravityAcpTokenPaths, antigravityAllDataRoots, antigravityCliDir } from './providers/antigravity/paths'
 import { geminiCredsPath, geminiDir } from './providers/gemini/billing'
 import { geminiTmpDir } from './providers/gemini/usage'
 import { grokAuthPaths, grokHomes } from './providers/grok/identity'
-import { kimiConfigPath, kimiCredentialPath, kimiSessionsDir } from './providers/kimi/paths'
+import { kimiConfigPath, kimiCredentialPath, kimiLegacyConfigPath, kimiSessionDirs } from './providers/kimi/paths'
 import type { ProviderId } from './providers/types'
 
 export type ProviderLocationKind = 'config' | 'auth' | 'usage' | 'state'
@@ -75,13 +75,20 @@ export async function providerLocations(providerId: ProviderId, homeDir?: string
     case 'opencode':
       candidates = opencodeDbPaths(homeDir).map(path => ['usage', path])
       break
-    case 'antigravity':
+    case 'antigravity': {
+      const [stateDb, dataRoots, acpTokens] = await Promise.all([
+        antigravityStateDb(homeDir),
+        antigravityAllDataRoots(homeDir),
+        antigravityAcpTokenPaths(homeDir),
+      ])
       candidates = [
-        ['state', await antigravityStateDb(homeDir)],
+        ['state', stateDb],
         ['config', antigravityCliDir(homeDir)],
-        ...antigravityDataRoots(homeDir).map(path => ['usage', path] as [ProviderLocationKind, string]),
+        ...acpTokens.map(path => ['auth', path] as [ProviderLocationKind, string]),
+        ...dataRoots.map(path => ['usage', path] as [ProviderLocationKind, string]),
       ]
       break
+    }
     case 'gemini':
       candidates = [
         ['config', geminiDir(homeDir)],
@@ -99,8 +106,9 @@ export async function providerLocations(providerId: ProviderId, homeDir?: string
     case 'kimi':
       candidates = [
         ['config', kimiConfigPath(homeDir)],
+        ['config', kimiLegacyConfigPath(homeDir)],
         ['auth', kimiCredentialPath(homeDir)],
-        ['usage', kimiSessionsDir(homeDir)],
+        ...kimiSessionDirs(homeDir).map(path => ['usage', path] as [ProviderLocationKind, string]),
       ]
       break
   }

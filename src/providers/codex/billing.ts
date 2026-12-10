@@ -175,7 +175,6 @@ async function fetchResetCredits(base: string, headers: Record<string, string>, 
       headers: {
         ...headers,
         'OpenAI-Beta': 'codex-1',
-        'originator': 'Codex Desktop',
       },
       signal: AbortSignal.timeout(timeout),
     })
@@ -317,7 +316,6 @@ export async function codexBilling(
   if (account.quotaSource) {
     const fetched = await fetchQuotaSource(account.quotaSource, {
       'OpenAI-Beta': 'codex-1',
-      originator: 'Codex Desktop',
     })
     if (!fetched.ok) return { plan: null, metrics: [], error: fetched.error }
     const res = fetched.response
