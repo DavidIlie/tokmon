@@ -1,4 +1,5 @@
 import type { IncomingMessage, Server } from 'node:http'
+import { BlockList, isIP } from 'node:net'
 import type { Duplex } from 'node:stream'
 import * as NodeHttpServer from '@effect/platform-node/NodeHttpServer'
 import { NodeWS } from '@effect/platform-node/NodeSocket'
@@ -16,6 +17,7 @@ import {
   TOKMON_WS_METHODS,
   TOKMON_WS_PATH,
   TokmonRpcGroup,
+  type SnapshotSurface,
 } from '../rpc/contract'
 import {
   applyConfigUpdate,
@@ -26,24 +28,46 @@ import {
 } from './config-control'
 import type { DataEngine } from './data-engine'
 import { createSnapshotDeltaEncoder } from './snapshot-delta'
+import { projectSnapshotForDesktop } from './snapshot-projection'
 import { listHomeDirectory } from './fs'
 import { isAllowedLocalRequest } from './request-guard'
 
 interface MountWsRpcDeps {
   readonly engine: DataEngine
   readonly state: { config: Config }
+  /** Optional write admission/drain gate owned by the server lifecycle. */
+  readonly runConfigWrite?: <T>(operation: () => Promise<T>) => Promise<T>
   /** Test seam for the config read boundary. */
   readonly readConfig?: () => Promise<Config>
   /** Test seam for the filesystem read boundary. */
   readonly browseHome?: typeof listHomeDirectory
 }
 
-function isWsPath(req: IncomingMessage): boolean {
+type WsEncoding = 'json' | 'msgpack'
+
+function parseWsRequest(req: IncomingMessage): { readonly isWs: boolean; readonly encoding: WsEncoding } {
   try {
-    return new URL(req.url ?? '/', 'http://127.0.0.1').pathname === TOKMON_WS_PATH
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (url.pathname !== TOKMON_WS_PATH) return { isWs: false, encoding: 'json' }
+    return {
+      isWs: true,
+      encoding: url.searchParams.get('encoding') === 'msgpack' ? 'msgpack' : 'json',
+    }
   } catch {
-    return false
+    return { isWs: false, encoding: 'json' }
   }
+}
+
+const LOOPBACK_BLOCK_LIST = new BlockList()
+LOOPBACK_BLOCK_LIST.addSubnet('127.0.0.0', 8, 'ipv4')
+LOOPBACK_BLOCK_LIST.addAddress('::1', 'ipv6')
+
+export function isLoopbackRemoteAddress(address: string | undefined): boolean {
+  if (!address) return false
+  const family = isIP(address)
+  if (family === 4) return LOOPBACK_BLOCK_LIST.check(address, 'ipv4')
+  if (family === 6) return LOOPBACK_BLOCK_LIST.check(address, 'ipv6')
+  return false
 }
 
 function rejectUpgrade(socket: Duplex, status = 403, message = 'Forbidden'): void {
@@ -55,7 +79,7 @@ function rejectUpgrade(socket: Duplex, status = 403, message = 'Forbidden'): voi
   try { socket.destroy() } catch {}
 }
 
-function snapshotStream(engine: DataEngine) {
+function snapshotStream(engine: DataEngine, surface: SnapshotSurface = 'full') {
   const raw = Stream.callback<ReturnType<DataEngine['snapshot']> extends infer S ? NonNullable<S> : never>((queue) =>
     Effect.gen(function* () {
       const scope = yield* Scope.Scope
@@ -69,7 +93,9 @@ function snapshotStream(engine: DataEngine) {
   // so slow consumers that drop intermediate snapshots can never desync.
   return Stream.suspend(() => {
     const encoder = createSnapshotDeltaEncoder()
-    return raw.pipe(Stream.map((snapshot) => encoder.next(snapshot)))
+    return raw.pipe(Stream.map((snapshot) =>
+      encoder.next(surface === 'desktop' ? projectSnapshotForDesktop(snapshot) : snapshot),
+    ))
   })
 }
 
@@ -100,9 +126,11 @@ function configUpdateEffect(
   engine: DataEngine,
   state: { config: Config },
   input: Parameters<typeof applyConfigUpdate>[2],
+  runConfigWrite?: <T>(operation: () => Promise<T>) => Promise<T>,
 ): Effect.Effect<Awaited<ReturnType<typeof applyConfigUpdate>>, ConfigRpcFailure> {
+  const apply = () => applyConfigUpdate(engine, state, input)
   return Effect.tryPromise({
-    try: () => applyConfigUpdate(engine, state, input),
+    try: () => (runConfigWrite ? runConfigWrite(apply) : apply()),
     catch: error => error,
   }).pipe(Effect.matchEffect({
     onFailure: configUpdateFailureEffect,
@@ -205,7 +233,7 @@ function startHeartbeat(wss: { clients: Set<unknown> }): () => void {
 
 export async function mountWsRpc(server: Server, deps: MountWsRpcDeps): Promise<() => Promise<void>> {
   const scope = await Effect.runPromise(Scope.make())
-  const wss = new NodeWS.WebSocketServer({ noServer: true })
+  const wss = new NodeWS.WebSocketServer({ noServer: true, perMessageDeflate: true })
   const stopHeartbeat = startHeartbeat(wss as never)
 
   const handlersLayer = TokmonRpcGroup.toLayer(
@@ -223,7 +251,7 @@ export async function mountWsRpc(server: Server, deps: MountWsRpcDeps): Promise<
           supportsTypedReadFailures(capabilities),
         ),
       [TOKMON_WS_METHODS.setConfig]: (config) =>
-        configUpdateEffect(deps.engine, deps.state, config as never),
+        configUpdateEffect(deps.engine, deps.state, config as never, deps.runConfigWrite),
       [TOKMON_WS_METHODS.refresh]: ({ scope }) =>
         refreshEffect(deps.engine, deps.state, scope),
       [TOKMON_WS_METHODS.browseFs]: ({ path, capabilities }) =>
@@ -235,29 +263,40 @@ export async function mountWsRpc(server: Server, deps: MountWsRpcDeps): Promise<
           }),
           supportsTypedReadFailures(capabilities),
         ),
-      [TOKMON_WS_METHODS.snapshot]: () => snapshotStream(deps.engine),
+      [TOKMON_WS_METHODS.snapshot]: ({ surface }) => snapshotStream(deps.engine, surface),
       [TOKMON_WS_METHODS.config]: () => configStream(deps.engine).pipe(Stream.map(toConfigState)),
     }),
   )
 
-  const httpEffect = await Effect.runPromise(
-    RpcServer.toHttpEffectWebsocket(TokmonRpcGroup, {
-      spanPrefix: 'tokmon.rpc',
-      spanAttributes: {
-        'rpc.transport': 'websocket',
-        'rpc.system': 'effect-rpc',
-      },
-    }).pipe(
-      Effect.provide(handlersLayer.pipe(Layer.provideMerge(RpcSerialization.layerJson))),
-      Scope.provide(scope),
-    ),
-  )
+  const makeRpcUpgradeHandler = async (
+    serializationLayer: typeof RpcSerialization.layerJson | typeof RpcSerialization.layerMsgPack,
+    encoding: WsEncoding,
+  ) => {
+    const httpEffect = await Effect.runPromise(
+      RpcServer.toHttpEffectWebsocket(TokmonRpcGroup, {
+        spanPrefix: 'tokmon.rpc',
+        spanAttributes: {
+          'rpc.transport': 'websocket',
+          'rpc.system': 'effect-rpc',
+          'rpc.encoding': encoding,
+        },
+      }).pipe(
+        Effect.provide(handlersLayer.pipe(Layer.provideMerge(serializationLayer))),
+        Scope.provide(scope),
+      ),
+    )
 
-  const upgradeHandler = await Effect.runPromise(
-    NodeHttpServer.makeUpgradeHandler(Effect.succeed(wss), httpEffect, { scope }).pipe(
-      Scope.provide(scope),
-    ),
-  )
+    return Effect.runPromise(
+      NodeHttpServer.makeUpgradeHandler(Effect.succeed(wss), httpEffect, { scope }).pipe(
+        Scope.provide(scope),
+      ),
+    )
+  }
+
+  const [jsonUpgradeHandler, msgPackUpgradeHandler] = await Promise.all([
+    makeRpcUpgradeHandler(RpcSerialization.layerJson, 'json'),
+    makeRpcUpgradeHandler(RpcSerialization.layerMsgPack, 'msgpack'),
+  ])
 
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     if (!isAllowedLocalRequest(req, deps.state.config.allowNetworkAccess, deps.state.config.allowedHosts)) {
@@ -266,8 +305,17 @@ export async function mountWsRpc(server: Server, deps: MountWsRpcDeps): Promise<
     }
     // Vite owns its HMR upgrade path in dev mode. Only intercept tokmon RPC;
     // rejecting every other upgrade here destroys valid HMR connections.
-    if (!isWsPath(req)) return
-    upgradeHandler(req, socket, head)
+    const parsed = parseWsRequest(req)
+    if (!parsed.isWs) return
+    // Deflate saves bandwidth over LAN/WAN but wastes CPU on loopback sockets.
+    if (isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      delete req.headers['sec-websocket-extensions']
+    }
+    if (parsed.encoding === 'msgpack') {
+      msgPackUpgradeHandler(req, socket, head)
+    } else {
+      jsonUpgradeHandler(req, socket, head)
+    }
   }
 
   server.prependListener('upgrade', onUpgrade)

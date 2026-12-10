@@ -1,5 +1,5 @@
 import type { Config } from '../../web/contract'
-import type { DesktopState } from '../shared/desktop-contract'
+import type { DesktopState, DesktopStatePatch } from '../shared/desktop-contract'
 
 export type ConfigMutation = (config: Config) => Config
 
@@ -27,11 +27,64 @@ export class OptimisticConfigUpdates {
   private snapshotsByPrivacy = new Map<boolean, DesktopState['snapshot']>()
   private nextId = 1
 
+  /** Main's sequence for the newest state merged here; null before the first full state. */
+  private lastSeq: number | null = null
+  /** Patches that arrived before the first full state, replayed once it lands. */
+  private buffered: DesktopStatePatch[] = []
+
+  /**
+   * Take a full state from main. The first one also replays any patch that
+   * overtook the `getState()` reply, but only patches newer than that reply.
+   */
   accept(state: DesktopState): DesktopState {
+    const stale = this.authoritative !== null
+      && state.stateSeq !== undefined
+      && this.lastSeq !== null
+      && state.stateSeq < this.lastSeq
+    if (stale) return this.project()
+    this.commit(state)
+    this.lastSeq = state.stateSeq ?? 0
+    const buffered = this.buffered
+    this.buffered = []
+    for (const patch of buffered) {
+      const newer = patch.stateSeq !== undefined
+        ? patch.stateSeq > this.lastSeq
+        : state.stateSeq === undefined
+      if (newer) this.merge(patch)
+    }
+    return this.project()
+  }
+
+  /**
+   * Merge a partial state push from main. Before the first full state there is
+   * nothing to merge into, so the patch is held until `accept` and null comes
+   * back. A patch at or below the last merged sequence is stale and also
+   * returns null.
+   */
+  applyPatch(patch: DesktopStatePatch): DesktopState | null {
+    if (!this.authoritative) {
+      this.buffered.push(patch)
+      return null
+    }
+    if (patch.stateSeq !== undefined && this.lastSeq !== null && patch.stateSeq <= this.lastSeq) return null
+    this.merge(patch)
+    return this.project()
+  }
+
+  private merge(patch: DesktopStatePatch): void {
+    this.commit({ ...this.authoritative!, ...patch })
+    if (patch.stateSeq !== undefined) this.lastSeq = patch.stateSeq
+  }
+
+  private commit(state: DesktopState): void {
     this.authoritative = state
     const snapshotPrivacy = this.snapshotPrivacy(state)
     if (snapshotPrivacy !== null) this.snapshotsByPrivacy.set(snapshotPrivacy, state.snapshot)
-    return this.project()
+  }
+
+  /** The last daemon-confirmed state, without optimistic writes applied. */
+  getAuthoritative(): DesktopState | null {
+    return this.authoritative
   }
 
   enqueue(mutate: ConfigMutation): { id: number; state: DesktopState | null } {
@@ -40,30 +93,46 @@ export class OptimisticConfigUpdates {
     return { id, state: this.authoritative ? this.project() : null }
   }
 
-  begin(id: number, state: DesktopState): { config: Config; state: DesktopState } {
-    this.authoritative = state
+  /**
+   * Start a write from the state already held here, so saving costs no extra IPC
+   * round trip. `base` is the config a rejected save reported: the retry builds on it.
+   */
+  beginFromAuthoritative(
+    id: number,
+    base?: { config: Config; configRevision: number },
+  ): { config: Config; expectedRevision: number; state: DesktopState } {
+    if (base) this.adoptConfig(base.config, base.configRevision)
+    const state = this.authoritative
+    if (!state?.config || state.configRevision === null) throw new Error('config unavailable')
     const pending = this.require(id)
-    if (!state.config || state.configRevision === null) throw new Error('config unavailable')
     pending.baseRevision = state.configRevision
     pending.submitted = pending.mutate(structuredClone(state.config))
-    return { config: pending.submitted, state: this.project() }
+    return { config: pending.submitted, expectedRevision: state.configRevision, state: this.project() }
   }
 
-  complete(id: number, state: DesktopState): DesktopState {
-    this.authoritative = state
+  /** Settle a write with the config the daemon confirmed. */
+  completeConfig(id: number, config: Config, configRevision: number): DesktopState {
+    this.adoptConfig(config, configRevision)
     this.remove(id)
     return this.project()
   }
 
-  fail(id: number, state: DesktopState): DesktopState {
-    this.authoritative = state
-    this.remove(id)
-    return this.project()
-  }
-
-  cancel(id: number): DesktopState | null {
+  /**
+   * Drop a write that could not be saved, adopting the daemon's config when the
+   * failure reported one. Null only when no state has arrived yet.
+   */
+  failConfig(id: number, config?: Config, configRevision?: number): DesktopState | null {
+    if (config && configRevision !== undefined) this.adoptConfig(config, configRevision)
     this.remove(id)
     return this.authoritative ? this.project() : null
+  }
+
+  /** A state push can overtake a save reply; never step back to an older revision. */
+  private adoptConfig(config: Config, configRevision: number): void {
+    const state = this.authoritative
+    if (!state) throw new Error('config unavailable')
+    if (state.configRevision !== null && state.configRevision > configRevision) return
+    this.authoritative = { ...state, config, configRevision }
   }
 
   private project(): DesktopState {

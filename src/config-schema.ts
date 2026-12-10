@@ -83,11 +83,16 @@ export interface TrayConfig {
 export const DESKTOP_GRAPH_RANGES = [7, 14, 30] as const
 export type DesktopGraphRange = typeof DESKTOP_GRAPH_RANGES[number]
 
+export const DESKTOP_HEADER_STYLES = ['minimal', 'scoped', 'radial', 'rings'] as const
+export type DesktopHeaderStyle = typeof DESKTOP_HEADER_STYLES[number]
+
 export interface DesktopConfig {
   /** Provider ids whose popover card is expanded; multi-open, order-insensitive. */
   expandedProviders: string[]
   /** Number of trailing calendar days shown in desktop usage sparklines. */
   graphRangeDays: DesktopGraphRange
+  /** User-selected top summary header layout in the desktop popover. */
+  headerStyle: DesktopHeaderStyle
 }
 
 export interface DetectedAccountRef {
@@ -237,6 +242,7 @@ const MAX_EXPANDED_PROVIDERS = 32
 export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   expandedProviders: [],
   graphRangeDays: 14,
+  headerStyle: 'minimal',
 }
 
 export const DEFAULT_ACCOUNT_DETECTION_CONFIG: AccountDetectionConfig = {
@@ -730,6 +736,9 @@ export function repairConfig(input: unknown): ConfigRepair {
     graphRangeDays: DESKTOP_GRAPH_RANGES.includes(rawDesktop.graphRangeDays as DesktopGraphRange)
       ? rawDesktop.graphRangeDays as DesktopGraphRange
       : DEFAULT_DESKTOP_CONFIG.graphRangeDays,
+    headerStyle: DESKTOP_HEADER_STYLES.includes(rawDesktop.headerStyle as DesktopHeaderStyle)
+      ? rawDesktop.headerStyle as DesktopHeaderStyle
+      : DEFAULT_DESKTOP_CONFIG.headerStyle,
   }
   if (parsed.desktop !== undefined && !sameJson(parsed.desktop, desktop)) reasons.push('desktop contained invalid settings')
 

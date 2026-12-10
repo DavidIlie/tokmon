@@ -1,7 +1,7 @@
-import React, { useCallback } from 'react'
-import type { Config, WebAccount, WebSnapshot } from '../../web/contract'
-import { billingStatus, usageFromHeadroom } from '../../usage-semantics'
-import { formatTokens } from '../../shared/format'
+import React, { memo, useCallback, useMemo } from 'react'
+import type { DesktopGraphRange, WebAccount } from '../../web/contract'
+import { billingStatus, type HeadroomView } from '../../usage-semantics'
+import { formatCurrency } from '../../shared/format'
 import { accountIdentity } from './privacy'
 import { providerMark, providerMonogram } from './provider-icons'
 import { ProviderUsageStats } from './provider-usage-stats'
@@ -9,47 +9,34 @@ import {
   MAX_PINS,
   accountQuotas,
   activeSince,
+  compactDuration,
   freshness,
+  heroTokens,
   isActive,
   percentText,
   planLabel,
   providerRepresentative,
   providerFreshness,
-  providerTodayTokens,
   providerSecondarySummary,
   resetLabel,
   severity,
   severityTag,
   staleAgeLabel,
-  usageAriaValueText,
-  usageNumberText,
+  type BillingCadence,
+  type OverviewScope,
   type ProviderGroup,
-  type ProviderRepresentative,
+  type ProviderOverviewMetric,
   type Quota,
 } from './presentation'
 
-function ProviderChip({ providerId, used, remaining, resetsAt, subject, pending, now }: {
-  providerId: string; used: number | null; remaining: number | null
-  resetsAt: number | null; subject: string; pending: boolean; now: number
-}) {
-  const level = severity(remaining)
+/** The provider's mark at whatever size its parent gives it; a monogram when it has none. */
+export function ProviderMarkIcon({ providerId, style }: { providerId: string; style?: React.CSSProperties }) {
   const mark = providerMark(providerId)
-  const fill = used === null ? 0 : Math.max(0, Math.min(100, used))
+  if (!mark) return <span className="mark--fallback" style={style} aria-hidden="true">{providerMonogram(providerId).slice(0, 2)}</span>
   return (
-    <div
-      className="chip" data-sev={level} data-pending={pending || undefined}
-      role="meter" aria-label={subject} aria-valuetext={usageAriaValueText(subject, used, resetsAt, now)}
-      aria-valuemin={0} aria-valuemax={100}
-      {...(used === null ? {} : { 'aria-valuenow': Math.round(used) })}
-    >
-      <span className="chip-glyph" aria-hidden="true">
-        {mark
-          ? <svg viewBox={mark.viewBox} preserveAspectRatio="xMidYMid meet"><path d={mark.path} fill="currentColor" fillRule={mark.fillRule ?? 'nonzero'} /></svg>
-          : <span className="mark--fallback">{providerMonogram(providerId).slice(0, 2)}</span>}
-      </span>
-      <span className="chip-num" aria-hidden="true">{pending ? '' : usageNumberText(used)}</span>
-      <span className="chip-bar" aria-hidden="true"><i style={{ width: `${fill}%` }} /></span>
-    </div>
+    <svg viewBox={mark.viewBox} preserveAspectRatio="xMidYMid meet" style={style} aria-hidden="true" focusable="false">
+      <path d={mark.path} fillRule={mark.fillRule ?? 'nonzero'} style={{ fill: 'currentColor' }} />
+    </svg>
   )
 }
 
@@ -82,19 +69,25 @@ function MeterRow({ quota, subject, dimmed, now }: { quota: Quota; subject: stri
   )
 }
 
-function PinToggle({ pinned, pinPosition, pinCount, name, deny, onToggle }: {
+function PinToggle({ pinned, pinPosition, pinCount, hiddenPinCount, name, deny, onToggle }: {
   pinned: boolean
   pinPosition?: number | null
+  /** Pins visible in the menu bar right now. */
   pinCount: number
+  /** Saved pin slots held by providers that are disabled or unavailable. */
+  hiddenPinCount: number
   name: string
   deny: boolean
   onToggle(replaceLast: boolean): void
 }) {
+  const held = hiddenPinCount === 1
+    ? ' One saved slot is held by a disabled provider.'
+    : hiddenPinCount > 1 ? ` ${hiddenPinCount} saved slots are held by disabled providers.` : ''
   const label = pinned && pinPosition
     ? `Unpin ${name} from position ${pinPosition} in the menu bar`
-    : pinCount >= MAX_PINS
-      ? `Pin ${name} by replacing position ${MAX_PINS} in the menu bar with Option-click or Option-Enter`
-      : `Pin ${name} to position ${pinCount + 1} in the menu bar`
+    : pinCount + hiddenPinCount >= MAX_PINS
+      ? `Pin ${name} by replacing position ${MAX_PINS} in the menu bar with Option-click or Option-Enter.${held}`
+      : `Pin ${name} to position ${pinCount + 1} in the menu bar${held ? `.${held}` : ''}`
   return (
     <button
       type="button" className="pin" data-pinned={pinned} data-deny={deny} aria-pressed={pinned}
@@ -169,106 +162,175 @@ function accountHasUsageHistory(account: WebAccount): boolean {
   return !!table && (table.daily.length > 0 || table.weekly.length > 0 || table.monthly.length > 0)
 }
 
-interface ProviderCardProps {
+interface CollapsedMetric {
+  value: string
+  unit: string | null
+  /** The quiet second line; null leaves the value on its own. */
+  sub: string | null
+  /** True when the value is the quota percentage, so severity colours it. */
+  quota: boolean
+  /** Where the High / Very high word goes when the row mentions quota. */
+  sevPlacement: 'before' | 'after' | null
+}
+
+/**
+ * "3h 25m left" beside a quota; null when the window has no known reset. `terse`
+ * drops "left" for rows that also carry the High / Very high word, which keeps
+ * the metric narrow enough to leave the provider name whole.
+ */
+function resetShort(resetsAt: number | null, now: number, terse: boolean): string | null {
+  if (resetsAt === null || !Number.isFinite(resetsAt)) return null
+  const seconds = (resetsAt - now) / 1000
+  const duration = seconds > 5 * 60 ? compactDuration(seconds) : null
+  if (!duration) return 'resets soon'
+  return terse ? duration : `${duration} left`
+}
+
+/** The one number a collapsed row leads with, keyed by the header's scope. */
+function collapsedMetric(metric: ProviderOverviewMetric, scope: OverviewScope, pending: boolean, now: number): CollapsedMetric {
+  const used = metric.usedPct === null ? null : percentText(metric.usedPct)
+  const flagged = severityTag(metric.sev) !== null
+  const quota = (): CollapsedMetric => {
+    const reset = resetShort(metric.resetsAt, now, flagged)
+    // A flagged row with no reset shows the word alone rather than "High · used".
+    return { value: used!, unit: null, sub: reset ?? (flagged ? null : 'used'), quota: true, sevPlacement: 'before' }
+  }
+  const none = (sub: string): CollapsedMetric => ({
+    value: '—', unit: null, sub: pending ? 'Loading…' : sub, quota: false, sevPlacement: null,
+  })
+  if (scope === 'spend') {
+    return metric.todayCost === null
+      ? none('No spend data')
+      : { value: formatCurrency(metric.todayCost), unit: null, sub: 'today', quota: false, sevPlacement: null }
+  }
+  if (scope === 'quotas') return used === null ? none('No quota') : quota()
+  if (metric.todayTokens !== null) {
+    return {
+      value: heroTokens(metric.todayTokens), unit: 'tok',
+      sub: used === null ? 'today' : flagged ? used : `${used} used`,
+      quota: false, sevPlacement: used === null ? null : 'after',
+    }
+  }
+  return used === null ? none('No data') : quota()
+}
+
+export interface ProviderCardProps {
   group: ProviderGroup
-  snapshot: WebSnapshot
-  config: Config
+  /** This provider's headline numbers, shared with the overview header. */
+  metric: ProviderOverviewMetric
+  headroom: HeadroomView | undefined
+  billingIntervalMs: number | undefined
+  intervalMs: number
+  activeTimeoutMin: number
+  graphRangeDays: DesktopGraphRange
+  privacy: boolean
+  scope: OverviewScope
   pinned: boolean
   pinPosition: number | null
+  /** Pins visible in the menu bar right now. */
   pinCount?: number
+  /** Saved pin slots held by disabled or unavailable providers; they still count toward the limit. */
+  hiddenPinCount?: number
   expanded: boolean
   deny: boolean
   refreshing: boolean
+  /** Lit while the header's matching arc is hovered or focused. */
+  highlighted?: boolean
   now: number
-  onToggle(): void
-  onPin(replaceLast: boolean): void
-  onArrow(direction: 'up' | 'down'): void
+  onToggle(providerId: string): void
+  onPin(providerId: string, replaceLast: boolean): void
+  onArrow(providerId: string, direction: 'up' | 'down'): void
+  onHover(providerId: string | null): void
   onRemoveAccount(account: WebAccount): void
 }
 
-export function ProviderCard({
-  group, snapshot, config, pinned, pinPosition = null, pinCount = 0, expanded, deny, refreshing, now, onToggle, onPin, onArrow, onRemoveAccount,
+export const ProviderCard = memo(function ProviderCard({
+  group, metric, headroom, billingIntervalMs, intervalMs, activeTimeoutMin, graphRangeDays, privacy, scope,
+  pinned, pinPosition = null, pinCount = 0, hiddenPinCount = 0, expanded, deny, refreshing, highlighted = false, now,
+  onToggle, onPin, onArrow, onHover, onRemoveAccount,
 }: ProviderCardProps) {
-  const activeTimeoutMin = config.tray.activeTimeoutMin
-  const rep = providerRepresentative(group.accounts, activeTimeoutMin, now)
-  const headroom = snapshot.providers.find(provider => provider.id === group.providerId)?.headroom
+  const providerId = group.providerId
+  const cadence = useMemo<BillingCadence>(() => ({ billingIntervalMs }), [billingIntervalMs])
+  // Daemon headroom already names the headline, so a collapsed card skips ranking
+  // every account's quotas. Only the open card's busiest/lightest line needs it.
+  const rep = !headroom || expanded ? providerRepresentative(group.accounts, activeTimeoutMin, now) : null
   const multi = group.accounts.length > 1
   const pending = providerPending(group.accounts)
-  const repRemaining = headroom?.value ?? rep.quota?.remaining ?? null
-  const repUsed = usageFromHeadroom(repRemaining)
-  const sev = severity(repRemaining)
+  const sev = metric.sev
   const sevWord = severityTag(sev)
-  const reset = headroom ? null : resetLabel(rep.quota?.resetsAt ?? null, now)
-  const secondary = headroom ? null : providerSecondarySummary(rep)
-  const quotaFreshness = providerFreshness(group.accounts, snapshot, now, headroom, rep.noData ? null : rep.account)
-  const providerError = group.accounts.some(account => freshness(account, snapshot, now) === 'error')
+  const secondary = expanded && rep ? providerSecondarySummary(rep) : null
+  const quotaFreshness = providerFreshness(group.accounts, cadence, now, headroom, rep && !rep.noData ? rep.account : null)
+  const providerError = group.accounts.some(account => freshness(account, cadence, now) === 'error')
   const providerStale = quotaFreshness.staleCount > 0
   const errorMessage = group.accounts.map(accountErrorText).find(Boolean) ?? 'Provider error'
-  const headerId = `provider-header-${group.providerId}`
-  const regionId = `provider-detail-${group.providerId}`
-  const subject = headroom ? `${group.name} usage` : rep.quota ? `${group.name} ${rep.quota.label}` : group.name
-  const todayTokens = providerTodayTokens(group.usageAccounts)
-  const noQuotaText = todayTokens === null ? 'No quota data' : `${formatTokens(todayTokens)} tokens today`
-  const valueText = headroom
-    ? (repUsed === null ? (pending ? 'Loading…' : noQuotaText) : `Usage ${percentText(repUsed)}`)
-    : rep.noData
-    ? (pending ? 'Loading…' : noQuotaText)
-    : rep.quota?.used != null ? `${percentText(rep.quota.used)} used` : 'No data'
-  const identityChip = multi
-    ? `${group.accounts.length} accounts`
-    : ''
-  const providerStatusAria = [
-    providerError ? 'could not refresh quota data' : null,
-    providerStale ? quotaFreshness.title : null,
-  ].filter(Boolean).join(', ')
-  const aria = headroom
-    ? [group.name, valueText, multi ? `${group.accounts.length} accounts` : identityChip, providerStatusAria, expanded ? 'expanded' : 'collapsed'].filter(Boolean).join(', ')
-    : buildProviderAria({ group, rep, multi, pending, sev, now, privacy: config.privacyMode, providerError, staleTitle: providerStale ? quotaFreshness.title : null, expanded })
+  const headerId = `provider-header-${providerId}`
+  const regionId = `provider-detail-${providerId}`
+  const shown = collapsedMetric(metric, scope, pending, now)
+  // The word that must accompany severity colour, sized to the line it sits in.
+  const flag = sevWord && shown.sevPlacement
+    ? <b className="sev-tag" style={{ fontSize: 'inherit' }}>{sevWord}</b>
+    : null
+  const fill = metric.usedPct === null ? 0 : Math.max(0, Math.min(100, metric.usedPct))
+  const activeAccount = metric.active
+    ? group.accounts.find(account => isActive(account, activeTimeoutMin, now)) ?? null
+    : null
+  const aria = buildProviderAria({
+    group, metric, multi, pending, now, providerError,
+    staleTitle: providerStale ? quotaFreshness.title : null, expanded,
+  })
+
+  const toggle = useCallback(() => onToggle(providerId), [onToggle, providerId])
+  const pin = useCallback((replaceLast: boolean) => onPin(providerId, replaceLast), [onPin, providerId])
+  const enter = useCallback(() => onHover(providerId), [onHover, providerId])
+  const leave = useCallback(() => onHover(null), [onHover])
   const onKeyDown = useCallback((event: React.KeyboardEvent) => {
-    if (event.key === 'ArrowDown') { event.preventDefault(); onArrow('down') }
-    else if (event.key === 'ArrowUp') { event.preventDefault(); onArrow('up') }
-    else if (event.key === 'ArrowRight' && !expanded) { event.preventDefault(); onToggle() }
-    else if (event.key === 'ArrowLeft' && expanded) { event.preventDefault(); onToggle() }
-  }, [expanded, onArrow, onToggle])
+    if (event.key === 'ArrowDown') { event.preventDefault(); onArrow(providerId, 'down') }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); onArrow(providerId, 'up') }
+    else if (event.key === 'ArrowRight' && !expanded) { event.preventDefault(); onToggle(providerId) }
+    else if (event.key === 'ArrowLeft' && expanded) { event.preventDefault(); onToggle(providerId) }
+  }, [expanded, onArrow, onToggle, providerId])
 
   return (
-    <section className="provider" data-expanded={expanded} aria-label={group.name}>
+    <section className="provider" data-expanded={expanded} data-highlighted={highlighted || undefined} aria-label={group.name}>
       <div className={`provider-card${providerError ? ' is-dimmed' : ''}`}>
         <div className="provider-headrow">
           <button
             type="button" className="provider-disclosure" id={headerId}
             aria-expanded={expanded} aria-controls={regionId} aria-label={aria}
-            data-sev={sev} onClick={onToggle} onKeyDown={onKeyDown}
+            onClick={toggle} onKeyDown={onKeyDown}
+            onPointerEnter={enter} onPointerLeave={leave} onFocus={enter} onBlur={leave}
           >
-            <span className="provider-lead">
-              <ProviderChip
-                providerId={group.providerId} used={repUsed} remaining={repRemaining}
-                resetsAt={headroom ? null : rep.quota?.resetsAt ?? null}
-                subject={subject} pending={pending && rep.noData} now={now}
-              />
-            </span>
-            <span className="provider-body">
+            <span className="provider-glyph" aria-hidden="true"><ProviderMarkIcon providerId={providerId} /></span>
+            <span className="provider-info">
               <span className="provider-titleline">
                 <span className="provider-name">{group.name}</span>
-                {group.sharedPlan && <span className="plan">{group.sharedPlan}</span>}
-                {identityChip && <span className="provider-count">· {identityChip}</span>}
-                {(headroom ? headroom.activeAccountIds.length > 0 : rep.providerActive) && <ActiveBeacon now={now} account={group.accounts.find(a => isActive(a, activeTimeoutMin, now)) ?? null} />}
-                <span className="provider-titleline__spacer" />
+                {/* One qualifier beside the name, so the name itself never has to truncate.
+                    The account count and plan are both one click away in the open card. */}
+                {metric.viaCliProxy
+                  ? <span className="provider-source-badge" title="Quota read through CLIProxy">CLIProxy</span>
+                  : multi
+                    ? <span className="provider-count">{group.accounts.length} accounts</span>
+                    : group.sharedPlan && <span className="plan">{group.sharedPlan}</span>}
+                {metric.active && <ActiveBeacon now={now} account={activeAccount} />}
                 {refreshing && <span className="spinner" role="status" aria-label="Refreshing" />}
                 {!refreshing && providerError && <ErrorMark message={errorMessage} />}
-                {!refreshing && providerStale && <span className="tag tag--stale" role="img" title={quotaFreshness.title!} aria-label={quotaFreshness.title!}>{quotaFreshness.label}</span>}
+                {!refreshing && providerStale && <span className="tag tag--stale" role="img" title={quotaFreshness.title!} aria-label={quotaFreshness.title!}>Stale</span>}
               </span>
-              <span className="provider-summaryline">
-                <span className="provider-value" data-sev={sev}>
-                  {valueText}
-                  {sevWord && <b className="sev-tag"> · {sevWord}</b>}
+              <span className="provider-bar" data-sev={sev} aria-hidden="true"><i style={{ width: `${fill}%` }} /></span>
+            </span>
+            <span className="provider-metric" data-sev={shown.quota ? sev : undefined}>
+              <span className="provider-metric-val">{shown.value}{shown.unit && <small>{shown.unit}</small>}</span>
+              {(shown.sub || flag) && (
+                <span className="provider-metric-sub" data-sev={sev}>
+                  {flag && shown.sevPlacement === 'before' && <>{flag}{shown.sub && ' · '}</>}
+                  {shown.sub}
+                  {flag && shown.sevPlacement === 'after' && <> · {flag}</>}
                 </span>
-                {reset && <span className="provider-reset">{reset}</span>}
-              </span>
+              )}
             </span>
             <Chevron expanded={expanded} />
           </button>
-          <PinToggle pinned={pinned} pinPosition={pinPosition} pinCount={pinCount} name={group.name} deny={deny} onToggle={onPin} />
+          <PinToggle pinned={pinned} pinPosition={pinPosition} pinCount={pinCount} hiddenPinCount={hiddenPinCount} name={group.name} deny={deny} onToggle={pin} />
         </div>
 
         <div className="provider-detail-wrap" data-expanded={expanded}>
@@ -276,17 +338,17 @@ export function ProviderCard({
             {expanded && (
               <ProviderUsageStats
                 accounts={group.usageAccounts} providerName={group.name}
-                intervalMs={snapshot.intervalMs} rangeDays={config.desktop.graphRangeDays} now={now}
+                intervalMs={intervalMs} rangeDays={graphRangeDays} now={now}
               />
             )}
-            {expanded && secondary && <p className="provider-secondary" title="Measured provider windows.">{secondary}</p>}
+            {secondary && <p className="provider-secondary" title="Most- and least-used account">{secondary}</p>}
             {expanded && group.accounts.map((account, index) => (
               <ExpandedAccount
-                key={account.id} account={account} snapshot={snapshot} config={config}
+                key={account.id} account={account} cadence={cadence} privacy={privacy}
                 providerName={group.name} showPlan={group.sharedPlan === null} first={index === 0}
                 showIdentity={multi}
                 activeTimeoutMin={activeTimeoutMin} now={now}
-                onRemove={() => onRemoveAccount(account)}
+                onRemove={onRemoveAccount}
               />
             ))}
           </div>
@@ -294,19 +356,19 @@ export function ProviderCard({
       </div>
     </section>
   )
-}
+})
 
-function ExpandedAccount({ account, snapshot, config, providerName, showPlan, showIdentity, first, activeTimeoutMin, now, onRemove }: {
-  account: WebAccount; snapshot: WebSnapshot; config: Config; providerName: string
+function ExpandedAccount({ account, cadence, privacy, providerName, showPlan, showIdentity, first, activeTimeoutMin, now, onRemove }: {
+  account: WebAccount; cadence: BillingCadence; privacy: boolean; providerName: string
   showPlan: boolean; showIdentity: boolean; first: boolean; activeTimeoutMin: number; now: number
-  onRemove(): void
+  onRemove(account: WebAccount): void
 }) {
-  const fresh = freshness(account, snapshot, now)
+  const fresh = freshness(account, cadence, now)
   const active = isActive(account, activeTimeoutMin, now)
   const pending = accountPending(account)
   const quotas = accountQuotas(account)
   const plan = planLabel(account.plan)
-  const identity = accountIdentity(account, config.privacyMode)
+  const identity = accountIdentity(account, privacy)
   const errorText = accountErrorText(account)
   const waiting = billingStatus(account.billing, account.billingState) === 'waiting'
   const removable = showIdentity && account.source === 'auto'
@@ -327,7 +389,7 @@ function ExpandedAccount({ account, snapshot, config, providerName, showPlan, sh
               type="button" className="account-remove"
               title={`Remove ${identity} from Tokmon. Provider files and sign-in are not changed.`}
               aria-label={`Remove ${identity} from Tokmon`}
-              onClick={onRemove}
+              onClick={() => onRemove(account)}
             >Remove</button>
           )}
         </div>
@@ -350,22 +412,25 @@ function ExpandedAccount({ account, snapshot, config, providerName, showPlan, sh
   )
 }
 
-function buildProviderAria({ group, rep, multi, pending, sev, now, privacy, providerError, staleTitle, expanded }: {
-  group: ProviderGroup; rep: ProviderRepresentative; multi: boolean; pending: boolean
-  sev: ReturnType<typeof severity>; now: number; privacy: boolean; providerError: boolean; staleTitle: string | null; expanded: boolean
+/** Everything the collapsed row shows or implies, whatever scope the list is keyed to. */
+function buildProviderAria({ group, metric, multi, pending, now, providerError, staleTitle, expanded }: {
+  group: ProviderGroup; metric: ProviderOverviewMetric; multi: boolean; pending: boolean
+  now: number; providerError: boolean; staleTitle: string | null; expanded: boolean
 }): string {
-  const parts: string[] = [group.name]
+  const parts: string[] = [metric.viaCliProxy ? `${group.name} via CLIProxy` : group.name]
   if (group.sharedPlan) parts.push(group.sharedPlan)
   if (multi) parts.push(`${group.accounts.length} accounts`)
-  if (rep.noData) parts.push(pending ? 'loading' : 'no usage data')
-  else if (rep.quota) {
-    if (rep.quota.used !== null) parts.push(`${percentText(rep.quota.used)} used`)
-    if (multi && rep.account) parts.push(`via ${accountIdentity(rep.account, privacy)}`)
-    const word = severityTag(sev)
+  if (metric.usedPct === null) parts.push(pending ? 'loading' : 'no quota data')
+  else {
+    parts.push(`${percentText(metric.usedPct)} used`)
+    const word = severityTag(severity(metric.remainingPct))
     if (word) parts.push(word.toLowerCase())
-    const reset = resetLabel(rep.quota.resetsAt, now)
+    const reset = resetLabel(metric.resetsAt, now)
     if (reset) parts.push(reset.toLowerCase())
   }
+  if (metric.todayTokens !== null) parts.push(`${heroTokens(metric.todayTokens)} tokens today`)
+  if (metric.todayCost !== null) parts.push(`${formatCurrency(metric.todayCost)} today`)
+  if (metric.active) parts.push('active now')
   if (providerError) parts.push('data may be outdated, could not refresh')
   if (staleTitle) parts.push(staleTitle)
   parts.push(expanded ? 'expanded' : 'collapsed')

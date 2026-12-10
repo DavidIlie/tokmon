@@ -16,6 +16,7 @@ import {
   type ConfigUpdateRequest,
   type FsListing,
   type RefreshScope,
+  type SnapshotSurface,
 } from '../rpc/contract'
 import { createSnapshotDeltaDecoder } from '../web/snapshot-delta'
 
@@ -23,6 +24,10 @@ export type RpcConnState = 'connecting' | 'live' | 'reconnecting' | 'error' | 'c
 
 export interface DaemonRpcClientOptions {
   readonly transport?: 'auto' | 'node' | 'browser'
+  /** Wire encoding for Node WebSocket transport. Defaults to `'json'`. */
+  readonly encoding?: 'json' | 'msgpack'
+  /** Snapshot projection surface requested on `tokmon.snapshot`. Defaults to full snapshot. */
+  readonly snapshotSurface?: SnapshotSurface
   /** Maximum supervisor retries after the initial connection attempt. */
   readonly reconnectAttempts?: number
   readonly reconnectBaseDelayMs?: number
@@ -115,7 +120,7 @@ const DEFAULT_STALE_FLOOR_MS = 90_000
 
 const dynamicImport = new Function('specifier', 'return import(specifier)') as <T>(specifier: string) => Promise<T>
 
-function toWsUrl(baseUrl: string): string {
+function toWsUrl(baseUrl: string, encoding: 'json' | 'msgpack' = 'json'): string {
   const base = typeof window === 'undefined' ? undefined : window.location.origin
   const url = new URL(baseUrl, base)
   if (url.protocol === 'http:') url.protocol = 'ws:'
@@ -127,7 +132,14 @@ function toWsUrl(baseUrl: string): string {
   url.searchParams.delete('tokmonToken')
   url.searchParams.delete('wsToken')
   url.pathname = TOKMON_WS_PATH
+  if (encoding === 'msgpack') url.searchParams.set('encoding', 'msgpack')
+  else url.searchParams.delete('encoding')
   return url.toString()
+}
+
+function isMsgPackUpgradeRejection(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /unexpected server response:\s*(400|404|415|426)\b/i.test(message)
 }
 
 function shouldUseNodeTransport(transport: DaemonRpcClientOptions['transport']): boolean {
@@ -182,7 +194,12 @@ function rethrowCause<E>(cause: Cause.Cause<unknown>): Effect.Effect<never, E> {
 }
 
 export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientOptions = {}): DaemonRpcClient {
-  const url = toWsUrl(baseUrl)
+  const jsonUrl = toWsUrl(baseUrl, 'json')
+  const msgPackUrl = toWsUrl(baseUrl, 'msgpack')
+  const useNodeTransport = shouldUseNodeTransport(options.transport)
+  let activeEncoding: 'json' | 'msgpack' = options.encoding === 'msgpack' && useNodeTransport ? 'msgpack' : 'json'
+  let confirmedMsgPack = false
+  const snapshotPayload = options.snapshotSurface ? { surface: options.snapshotSurface } : {}
   const requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? 30_000)
   // Backstop only: deliberately looser than the connect budget so it never races
   // the real connect error, and only ever converts a rendezvous bug into a reject.
@@ -292,6 +309,9 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
         Effect.mapError((death) => death.error ?? new DaemonRpcConnectionError()),
       )
       return yield* effectFor(session.client).pipe(
+        Effect.tap(() => Effect.sync(() => {
+          if (activeEncoding === 'msgpack') confirmedMsgPack = true
+        })),
         Effect.timeoutOrElse({
           duration: Duration.millis(requestTimeoutMs),
           orElse: () => Effect.fail(new DaemonRpcRequestTimeoutError(method, requestTimeoutMs)),
@@ -308,21 +328,28 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
       )
     }))
 
-  const connect = (
-    scope: Scope.Scope,
+  const connectWithEncoding = (
+    attemptScope: Scope.Scope,
+    attemptEncoding: 'json' | 'msgpack',
     onDeath: (death: SessionDeath) => void,
+    verifyMsgPack: boolean,
   ): Effect.Effect<Session, unknown> =>
     Effect.gen(function* () {
       const ready = Deferred.makeUnsafe<void>()
       const dead = Deferred.makeUnsafe<never, SessionDeath>()
+      let handedOff = false
       // doneUnsafe returns false on the second settle: that is the idempotence
       // guarantee that used to live in an explicit `invalidated` flag.
       const signal = (death: SessionDeath) => {
-        if (Deferred.doneUnsafe(dead, Effect.fail(death))) onDeath(death)
+        if (Deferred.doneUnsafe(dead, Effect.fail(death)) && handedOff) onDeath(death)
       }
 
+      const attemptUrl = attemptEncoding === 'msgpack' ? msgPackUrl : jsonUrl
+      const serializationLayer = attemptEncoding === 'msgpack'
+        ? RpcSerialization.layerMsgPack
+        : RpcSerialization.layerJson
       const socketLayer = yield* Effect.tryPromise({
-        try: () => socketLayerFor(url, options.transport, requestTimeoutMs),
+        try: () => socketLayerFor(attemptUrl, options.transport, requestTimeoutMs),
         catch: (error: unknown) => error,
       })
       const connectionHooksLayer = Layer.succeed(
@@ -341,15 +368,15 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
           retryTransientErrors: false,
         }),
       ).pipe(
-        Layer.provide(Layer.mergeAll(socketLayer, RpcSerialization.layerJson, connectionHooksLayer)),
+        Layer.provide(Layer.mergeAll(socketLayer, serializationLayer, connectionHooksLayer)),
       )
 
       // Built into the attempt scope, so the socket finalizer is registered first
       // and — under sequential reverse-order finalization — released last.
-      const context = yield* Layer.build(protocolLayer).pipe(Scope.provide(scope))
+      const context = yield* Layer.build(protocolLayer).pipe(Scope.provide(attemptScope))
       const client = yield* RpcClient.make(TokmonRpcGroup).pipe(
         Effect.provide(context),
-        Scope.provide(scope),
+        Scope.provide(attemptScope),
       )
 
       yield* Deferred.await(ready).pipe(
@@ -366,13 +393,87 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
         }),
       )
 
+      if (attemptEncoding === 'msgpack' && verifyMsgPack) {
+        // Legacy JSON-only daemons ignore `?encoding=msgpack` and accept the WS
+        // upgrade using JSON serialization. Probe with a lightweight read RPC
+        // before publishing the session so mismatches fall back to JSON inside
+        // the same connection attempt.
+        const probeTimeoutMs = Math.min(requestTimeoutMs, 1_500)
+        yield* client[TOKMON_WS_METHODS.getConfig]({
+          capabilities: [TYPED_READ_FAILURES_CAPABILITY],
+        }).pipe(
+          Effect.asVoid,
+          Effect.raceFirst(
+            Deferred.await(dead).pipe(
+              Effect.mapError((death) => death.error ?? new DaemonRpcConnectionError()),
+            ),
+          ),
+          Effect.timeoutOrElse({
+            duration: Duration.millis(probeTimeoutMs),
+            orElse: () => Effect.fail(
+              new DaemonRpcConnectionError(`daemon RPC msgpack handshake timed out after ${probeTimeoutMs}ms`),
+            ),
+          }),
+          Effect.catchCause((cause): Effect.Effect<void, unknown> => {
+            if (Cause.hasInterruptsOnly(cause)) return rethrowCause(cause)
+            const error = failureOf(cause)
+            // A typed ConfigReadFailure proves the peer decoded our msgpack
+            // request and encoded a valid msgpack response.
+            if (!isSessionFailure(error) && error && typeof error === 'object' && (error as { kind?: unknown }).kind === 'config-read') {
+              return Effect.void
+            }
+            return Effect.fail(error)
+          }),
+        )
+      }
+
+      handedOff = true
       const session: Session = {
         client,
-        scope,
+        scope: attemptScope,
         dead,
         kill: (state, error) => { signal({ state, error }) },
       }
       return session
+    })
+
+  const connect = (
+    scope: Scope.Scope,
+    onDeath: (death: SessionDeath) => void,
+  ): Effect.Effect<Session, unknown> =>
+    Effect.gen(function* () {
+      if (activeEncoding === 'msgpack' && !confirmedMsgPack) {
+        const msgPackScope = yield* Scope.fork(scope)
+        const msgPackExit = yield* Effect.exit(
+          connectWithEncoding(msgPackScope, 'msgpack', onDeath, true),
+        )
+        if (Exit.isSuccess(msgPackExit)) {
+          confirmedMsgPack = true
+          return msgPackExit.value
+        }
+        yield* Scope.close(msgPackScope, Exit.void).pipe(Effect.ignore)
+        if (Cause.hasInterruptsOnly(msgPackExit.cause)) {
+          return yield* rethrowCause(msgPackExit.cause)
+        }
+        if (closed) {
+          return yield* Effect.fail(closedError())
+        }
+        const msgPackError = failureOf(msgPackExit.cause)
+        if (isMsgPackUpgradeRejection(msgPackError)) {
+          activeEncoding = 'json'
+        }
+        // Retry with JSON inside the same connection attempt so unary callers
+        // and subscriptions transparently recover from JSON-only or 415 peers.
+        const jsonExit = yield* Effect.exit(
+          connectWithEncoding(scope, 'json', onDeath, false),
+        )
+        if (Exit.isSuccess(jsonExit)) {
+          activeEncoding = 'json'
+          return jsonExit.value
+        }
+        return yield* Effect.failCause(jsonExit.cause)
+      }
+      return yield* connectWithEncoding(scope, activeEncoding, onDeath, false)
     })
 
   const watchdog = (subscription: Subscription<unknown>, session: Session) => {
@@ -405,6 +506,7 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
           subscription.streamFor(session.client).pipe(
             Stream.runForEach((value) =>
               Effect.sync(() => {
+                if (activeEncoding === 'msgpack') confirmedMsgPack = true
                 subscription.lastValueAt = Date.now()
                 if (subscription.staleAfterFor) subscription.staleAfterMs = subscription.staleAfterFor(value)
                 try { subscription.onValue(value) } catch (error) { reportSubscriberError(error) }
@@ -484,6 +586,9 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
       const onDeath = (death: SessionDeath) => {
         // Pre-publish deaths are reported by the connect failure path instead.
         if (published === null) return
+        if (activeEncoding === 'msgpack' && !confirmedMsgPack && death.state === 'error') {
+          activeEncoding = 'json'
+        }
         if (connSlot._tag === 'live' && connSlot.session === published) connSlot = { _tag: 'idle' }
         setConn(death.state, death.error)
       }
@@ -492,6 +597,9 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
         Effect.catchCause((cause): Effect.Effect<never, CycleEnd> => {
           if (Cause.hasInterruptsOnly(cause)) return rethrowCause(cause)
           const error = failureOf(cause)
+          if (activeEncoding === 'msgpack' && !confirmedMsgPack && isMsgPackUpgradeRejection(error)) {
+            activeEncoding = 'json'
+          }
           if (connSlot._tag === 'connecting' && connSlot.deferred === deferred) connSlot = { _tag: 'idle' }
           setConn('error', error)
           Deferred.doneUnsafe(deferred, Effect.fail(error))
@@ -618,7 +726,7 @@ export function createDaemonRpcClient(baseUrl: string, options: DaemonRpcClientO
         // session and redials into a clean init — self-healing by design.
         client => Stream.suspend(() => {
           const decoder = createSnapshotDeltaDecoder()
-          return client[TOKMON_WS_METHODS.snapshot]({}).pipe(Stream.map(event => decoder.apply(event)))
+          return client[TOKMON_WS_METHODS.snapshot](snapshotPayload).pipe(Stream.map(event => decoder.apply(event)))
         }),
         onSnapshot,
         snapshot => Math.max(staleFloorMs, snapshot.intervalMs * 3),

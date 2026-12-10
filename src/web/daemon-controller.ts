@@ -3,6 +3,7 @@ import { loadConfig, type Config } from '../config'
 import { stopUsageCollection } from './usage-runner'
 import { TOKMON_CAPABILITIES, TOKMON_PROTOCOL_VERSION } from '../rpc/contract'
 import { startWebServer, type WebServerController } from './server'
+import type { DataEngine } from './data-engine'
 import { appVersion } from './static'
 import {
   acquireLock,
@@ -65,6 +66,12 @@ export interface DaemonController {
   lock: DaemonLock
   /** Present only when this process started the data engine. */
   config: Config | null
+  /** Present only when `role === 'owner'`, enabling in-process access to the data engine. */
+  local?: {
+    readonly engine: DataEngine
+    readonly state: { config: Config }
+    readonly runConfigWrite?: <T>(operation: () => Promise<T>) => Promise<T>
+  }
   /** Attached controllers release nothing. Owner shutdown is idempotent. */
   stop(): Promise<void>
 }
@@ -305,6 +312,7 @@ function owned(
     baseUrl: lock.url,
     lock,
     config,
+    ...(server.local ? { local: server.local } : {}),
     stop: () => {
       stopPromise ??= (async () => {
         owner.stopping = true

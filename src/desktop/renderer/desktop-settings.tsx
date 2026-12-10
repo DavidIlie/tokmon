@@ -18,6 +18,7 @@ import {
   setProviderDetectionEnabled,
   setProviderTrackingEnabled,
   type Config,
+  type DesktopHeaderStyle,
   type MenuBarDensity,
   type MenuBarElement,
   type MenuBarSpacingField,
@@ -25,7 +26,6 @@ import {
   type WebSnapshot,
 } from '../../web/contract'
 import type { DesktopState, DesktopUpdateState } from '../shared/desktop-contract'
-import { daemonLabel } from '../shared/presentation'
 import {
   isBuiltInThemePreset,
   isDarkOnlyThemePreset,
@@ -37,6 +37,7 @@ import {
 } from '../../theme'
 import { MenuBarStripPreview, menuBarValues } from './tray-strip-painter'
 import { menuBarWidthBudget, type MenuBarPlan } from '../shared/menu-bar-plan'
+import { daemonDiagnostics, HEADER_STYLE_OPTIONS } from '../shared/presentation'
 
 type PreviewStyle = React.CSSProperties & Record<'--preview-bg' | '--preview-accent' | '--preview-cost' | '--preview-dim', string>
 type MenuBarPreviewStyle = React.CSSProperties & Record<'--menubar-native-inset', string>
@@ -53,8 +54,60 @@ function themePreviewStyle(appearance: AppearanceConfig, preset: ThemePreset, sy
   }
 }
 
-function SettingsRow({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
-  return <div className="settings-row"><span><b>{label}</b>{hint && <small>{hint}</small>}</span><span className="settings-control">{children}</span></div>
+function SettingsRow({ label, hint, stacked = false, children }: {
+  label: string
+  hint?: string
+  /** Label and hint above a full-width control, for controls too wide to share a line. */
+  stacked?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <div className={stacked ? 'settings-row settings-row--stacked' : 'settings-row'}>
+      <span><b>{label}</b>{hint && <small>{hint}</small>}</span>
+      <span className="settings-control">{children}</span>
+    </div>
+  )
+}
+
+function SettingsGroup({ label, children }: { label: string; children: React.ReactNode }) {
+  const id = React.useId()
+  return (
+    <section className="settings-group" aria-labelledby={id}>
+      <h3 className="settings-group-label" id={id}>{label}</h3>
+      <div className="settings-group-body">{children}</div>
+    </section>
+  )
+}
+
+interface SegmentOption<T extends string | number> {
+  value: T
+  label: string
+  disabled?: boolean
+  title?: string
+}
+
+/** Radio-group segmented control. `data-label` lets CSS reserve the bold width so
+ *  selecting an option never shifts its neighbours. */
+function Segmented<T extends string | number>({ label, value, options, onChange, className }: {
+  label: string
+  value: T
+  options: ReadonlyArray<SegmentOption<T>>
+  onChange(value: T): void
+  className?: string
+}) {
+  return (
+    <span className={className ? `segmented ${className}` : 'segmented'} role="radiogroup" aria-label={label}>
+      {options.map(option => {
+        const active = option.value === value
+        return <button
+          key={String(option.value)} type="button" role="radio" aria-checked={active}
+          data-active={active} data-label={option.label}
+          disabled={option.disabled} aria-disabled={option.disabled || undefined} title={option.title}
+          onClick={() => { if (!active) onChange(option.value) }}
+        >{option.label}</button>
+      })}
+    </span>
+  )
 }
 
 function Toggle({ value, onChange, label, disabled = false, title }: {
@@ -70,16 +123,36 @@ function Toggle({ value, onChange, label, disabled = false, title }: {
   ><span /></button>
 }
 
+function BackChevron() {
+  return (
+    <svg className="settings-back-chevron" width="8" height="13" viewBox="0 0 8 13" aria-hidden="true" focusable="false">
+      <path d="M6.5 1.5 1.5 6.5l5 5" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function ForwardChevron() {
+  return (
+    <svg width="7" height="12" viewBox="0 0 7 12" aria-hidden="true" focusable="false">
+      <path d="m1.5 1.5 4 4.5-4 4.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
 function SettingsHeader({ title, backLabel, onBack }: { title: string; backLabel: string; onBack(): void }) {
   return (
     <header className="settings-header">
-      <button type="button" className="settings-back" aria-label={`Back to ${backLabel}`} onClick={onBack}>‹ {backLabel}</button>
+      <button type="button" className="settings-back" aria-label={`Back to ${backLabel}`} onClick={onBack}>
+        <BackChevron /><span>{backLabel}</span>
+      </button>
       <strong>{title}</strong>
     </header>
   )
 }
 
-export function SettingsHub({ config, onBack, onTheme, onMenuBar, onProviders, onDesktop, onQuit }: {
+const noop = () => {}
+
+export const SettingsHub = React.memo(function SettingsHub({ config, onBack, onTheme, onMenuBar, onProviders, onDesktop, onQuit, onDashboard = noop }: {
   config: Config
   onBack(): void
   onTheme(): void
@@ -87,11 +160,17 @@ export function SettingsHub({ config, onBack, onTheme, onMenuBar, onProviders, o
   onProviders(): void
   onDesktop(): void
   onQuit(): void
+  onDashboard?(): void
 }) {
   const preset = themePresetOption(config.appearance.preset).name
   const mode = isDarkOnlyThemePreset(config.appearance.preset)
     ? 'Dark'
     : config.appearance.mode === 'auto' ? 'Auto' : config.appearance.mode === 'light' ? 'Light' : 'Dark'
+  const removed = config.accountDetection.excludedAccounts.length
+  const providersSummary = [
+    config.accountDetection.enabled ? 'Automatic discovery on' : 'Manual accounts only',
+    ...(removed > 0 ? [`${removed} removed`] : []),
+  ].join(' · ')
   return (
     <section className="settings-view" aria-label="Settings">
       <SettingsHeader title="Settings" backLabel="Usage" onBack={onBack} />
@@ -99,30 +178,33 @@ export function SettingsHub({ config, onBack, onTheme, onMenuBar, onProviders, o
         <button type="button" className="settings-destination" onClick={onTheme}>
           <span className="theme-orbit" style={themePreviewStyle(config.appearance, config.appearance.preset, 'dark')} aria-hidden="true"><i /><i /><i /></span>
           <span><b>Theme</b><small>{preset} · {mode}</small></span>
-          <span className="destination-chevron" aria-hidden="true">›</span>
+          <span className="destination-chevron" aria-hidden="true"><ForwardChevron /></span>
         </button>
         <button type="button" className="settings-destination" onClick={onMenuBar}>
           <span className="menubar-glyph" aria-hidden="true"><i /><i /></span>
           <span><b>Menu Bar</b><small>Content, spacing, and compact screens</small></span>
-          <span className="destination-chevron" aria-hidden="true">›</span>
+          <span className="destination-chevron" aria-hidden="true"><ForwardChevron /></span>
         </button>
         <button type="button" className="settings-destination" onClick={onProviders}>
           <span className="detection-glyph" aria-hidden="true"><i /><i /></span>
-          <span><b>Providers &amp; Accounts</b><small>{config.accountDetection.enabled ? 'Automatic discovery on' : 'Manual accounts only'} · {config.accountDetection.excludedAccounts.length} removed</small></span>
-          <span className="destination-chevron" aria-hidden="true">›</span>
+          <span><b>Providers &amp; Accounts</b><small>{providersSummary}</small></span>
+          <span className="destination-chevron" aria-hidden="true"><ForwardChevron /></span>
         </button>
         <button type="button" className="settings-destination" onClick={onDesktop}>
           <span className="desktop-glyph" aria-hidden="true"><i /></span>
-          <span><b>Desktop App</b><small>Privacy, cards, startup, and updates</small></span>
-          <span className="destination-chevron" aria-hidden="true">›</span>
+          <span><b>Desktop App</b><small>Header, privacy, startup, and updates</small></span>
+          <span className="destination-chevron" aria-hidden="true"><ForwardChevron /></span>
         </button>
       </nav>
-      {/* Quit is an app command, not a preference: menu-bar apps keep it one click from
-          the menu, so it sits in the hub's footer rather than inside a settings page. */}
-      <button type="button" className="settings-quit" onClick={onQuit}>Quit Tokmon</button>
+      {/* The popover footer is hidden inside Settings, so the hub carries the two app
+          commands. Quit is not a preference: menu-bar apps keep it one click away. */}
+      <div className="settings-footer-actions">
+        <button type="button" className="settings-footer-dashboard" onClick={onDashboard}>Open Dashboard settings ↗</button>
+        <button type="button" className="settings-quit" onClick={onQuit}>Quit Tokmon</button>
+      </div>
     </section>
   )
-}
+})
 
 const MODES: ReadonlyArray<{ value: AppearanceConfig['mode']; label: string }> = [
   { value: 'auto', label: 'Auto' },
@@ -147,7 +229,7 @@ export function applyThemePreset(config: Config, preset: ThemePreset): Config {
   }
 }
 
-export function ThemeSettings({ config, systemMode, onPatch, onBack, onDashboard }: {
+export const ThemeSettings = React.memo(function ThemeSettings({ config, systemMode, onPatch, onBack, onDashboard }: {
   config: Config
   systemMode: 'light' | 'dark'
   onPatch(mutate: (config: Config) => Config): void
@@ -180,19 +262,15 @@ export function ThemeSettings({ config, systemMode, onPatch, onBack, onDashboard
       <SettingsHeader title="Theme" backLabel="Settings" onBack={onBack} />
       <div className="settings-list theme-settings-list">
         <div className="theme-section">
-          <div className="theme-section-copy"><b>Appearance</b><small>Auto is currently {systemMode}</small></div>
-          <span className="segmented theme-mode" role="radiogroup" aria-label="Appearance mode">
-            {MODES.map(option => {
+          <div className="theme-section-copy"><b>Appearance</b><small>Auto is using {systemMode === 'light' ? 'Light' : 'Dark'}</small></div>
+          <Segmented
+            className="theme-mode" label="Appearance mode" value={shownMode}
+            options={MODES.map(option => {
               const unavailable = darkOnly && option.value !== 'dark'
-              return <button
-                key={option.value} type="button" role="radio" aria-checked={shownMode === option.value}
-                data-active={shownMode === option.value}
-                disabled={unavailable} aria-disabled={unavailable}
-                title={unavailable ? 'Phosphor is dark only' : undefined}
-                onClick={() => onPatch(next => ({ ...next, appearance: { ...next.appearance, mode: option.value } }))}
-              >{option.label}</button>
+              return { ...option, disabled: unavailable, title: unavailable ? 'Phosphor is dark only' : undefined }
             })}
-          </span>
+            onChange={mode => onPatch(next => ({ ...next, appearance: { ...next.appearance, mode } }))}
+          />
         </div>
         <div className="theme-presets" role="radiogroup" aria-label="Theme preset">
           {THEME_PRESET_OPTIONS.map((option, index) => (
@@ -218,7 +296,7 @@ export function ThemeSettings({ config, systemMode, onPatch, onBack, onDashboard
       </button>
     </section>
   )
-}
+})
 
 const MENU_BAR_DENSITIES: ReadonlyArray<{ value: MenuBarDensity; label: string }> = [
   { value: 'comfortable', label: 'Comfortable' },
@@ -244,32 +322,30 @@ function MenuBarStepper({ label, field, value, onAdjust }: {
   )
 }
 
-export function MenuBarSettings({ config, snapshot, pins, platform, displayWidthPt, update, onPatch, onBack, onToast }: {
+const MENU_BAR_LAYOUTS: ReadonlyArray<SegmentOption<'auto' | 'custom'>> = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'custom', label: 'Custom' },
+]
+
+const MENU_BAR_VALUES: ReadonlyArray<SegmentOption<Config['tray']['menuBarValue']>> = [
+  { value: 'usage', label: 'Usage %' },
+  { value: 'todayTokens', label: 'Tokens today' },
+]
+
+export const MenuBarSettings = React.memo(function MenuBarSettings({ config, snapshot, pins, platform, displayWidthPt, onPatch, onBack, onToast }: {
   config: Config
   snapshot: WebSnapshot
   pins: string[]
   platform: string
   displayWidthPt: number
-  update: DesktopUpdateState
   onPatch(mutate: (config: Config) => Config): void
   onBack(): void
   onToast(message: string): void
 }) {
-  const [previewWidth, setPreviewWidth] = React.useState<number | null>(null)
   const [previewPlan, setPreviewPlan] = React.useState<MenuBarPlan | null>(null)
-  const previewStrip = React.useRef<HTMLSpanElement>(null)
   const menuBar = config.tray.menuBar
   const values = menuBarValues(snapshot, config, pins)
   const enabledElements = Object.values(menuBar.elements).filter(Boolean).length
-  React.useEffect(() => {
-    const canvas = previewStrip.current?.querySelector('canvas')
-    if (!canvas) { setPreviewWidth(null); return }
-    const measure = () => setPreviewWidth(Number.parseFloat(canvas.style.width) || canvas.getBoundingClientRect().width || null)
-    const observer = new ResizeObserver(measure)
-    observer.observe(canvas)
-    measure()
-    return () => observer.disconnect()
-  }, [values.length, menuBar, displayWidthPt, update.status])
   const setElement = (key: MenuBarElement, value: boolean) => {
     if (!value && menuBar.elements[key] && enabledElements === 1) {
       onToast('Keep at least one menu bar element visible.')
@@ -291,18 +367,13 @@ export function MenuBarSettings({ config, snapshot, pins, platform, displayWidth
       : null
   const nativeInsetPt = platform === 'darwin' ? MACOS_STATUS_ITEM_INLINE_INSET_PT : 0
   const nativePreviewStyle: MenuBarPreviewStyle = { '--menubar-native-inset': `${nativeInsetPt}px` }
-  const previewWidthCopy = previewWidth === null
-    ? '—'
-    : platform === 'darwin'
-      ? `${previewWidth.toFixed(1)} pt content · ${(previewWidth + nativeInsetPt * 2).toFixed(1)} pt item`
-      : `${previewWidth.toFixed(1)} pt content`
   return (
     <section className="settings-view menubar-settings" aria-label="Menu bar settings">
       <SettingsHeader title="Menu Bar" backLabel="Settings" onBack={onBack} />
       <div className="menubar-preview-stage" aria-label="Live menu bar preview">
         <div className="menubar-preview-band">
           <span className="menubar-preview-native" data-native={platform === 'darwin' || undefined} style={nativePreviewStyle}>
-            <span ref={previewStrip} className="menubar-preview-bracket" data-empty={pins.length === 0 || undefined}>
+            <span className="menubar-preview-bracket" data-empty={pins.length === 0 || undefined}>
               {pins.length === 0
                 ? <span className="menubar-preview-empty"><i aria-hidden="true" />Pin a provider from Usage</span>
                 : <MenuBarStripPreview
@@ -315,20 +386,16 @@ export function MenuBarSettings({ config, snapshot, pins, platform, displayWidth
           </span>
           <span className="menubar-preview-system" aria-hidden="true"><i /><i /><i /></span>
         </div>
-        <span className="menubar-preview-width">{previewWidthCopy}</span>
       </div>
-      <p className="menubar-preview-caption">Highlighted pill includes macOS’s 10 pt inset on each side. Brackets mark Tokmon content.</p>
+      <p className="menubar-preview-caption">Live macOS menu bar preview</p>
       <div className="settings-list menubar-controls">
         <p className="settings-platform-note">{platformNote}</p>
         {adaptiveNote && <p className="menubar-adaptive-note" role="status">{adaptiveNote}</p>}
         <SettingsRow label="Layout" hint={menuBar.mode === 'auto' ? 'Can simplify on compact displays' : 'Renders your chosen elements'}>
-          <span className="segmented" role="radiogroup" aria-label="Menu bar layout mode">
-            {(['auto', 'custom'] as const).map(mode => <button
-              key={mode} type="button" role="radio" aria-checked={menuBar.mode === mode}
-              data-active={menuBar.mode === mode}
-              onClick={() => onPatch(next => patchMenuBarPresentation(next, { mode }))}
-            >{mode === 'auto' ? 'Auto' : 'Custom'}</button>)}
-          </span>
+          <Segmented
+            label="Menu bar layout mode" value={menuBar.mode} options={MENU_BAR_LAYOUTS}
+            onChange={mode => onPatch(next => patchMenuBarPresentation(next, { mode }))}
+          />
         </SettingsRow>
         <div className="menubar-element-group" aria-label="Menu bar elements">
           {([
@@ -347,20 +414,17 @@ export function MenuBarSettings({ config, snapshot, pins, platform, displayWidth
             </SettingsRow>
           })}
         </div>
-        <SettingsRow label="Menu bar content" hint="What the menu bar number represents">
-          <span className="segmented" role="radiogroup" aria-label="Menu bar value">
-            <button type="button" role="radio" aria-checked={config.tray.menuBarValue === 'usage'} data-active={config.tray.menuBarValue === 'usage'} onClick={() => onPatch(next => setMenuBarValue(next, 'usage'))}>Usage</button>
-            <button type="button" role="radio" aria-checked={config.tray.menuBarValue === 'todayTokens'} data-active={config.tray.menuBarValue === 'todayTokens'} onClick={() => onPatch(next => setMenuBarValue(next, 'todayTokens'))}>Tokens today</button>
-          </span>
+        <SettingsRow label="Menu bar number">
+          <Segmented
+            label="Menu bar number" value={config.tray.menuBarValue} options={MENU_BAR_VALUES}
+            onChange={value => onPatch(next => setMenuBarValue(next, value))}
+          />
         </SettingsRow>
         <SettingsRow label="Density" hint={menuBar.mode === 'custom' ? 'Icon and text size' : 'Baseline spacing between elements'}>
-          <span className="segmented menubar-density" role="radiogroup" aria-label="Menu bar density">
-            {MENU_BAR_DENSITIES.map(option => <button
-              key={option.value} type="button" role="radio" aria-checked={menuBar.density === option.value}
-              data-active={menuBar.density === option.value}
-              onClick={() => onPatch(next => patchMenuBarPresentation(next, { density: option.value }))}
-            >{option.label}</button>)}
-          </span>
+          <Segmented
+            className="menubar-density" label="Menu bar density" value={menuBar.density} options={MENU_BAR_DENSITIES}
+            onChange={density => onPatch(next => patchMenuBarPresentation(next, { density }))}
+          />
         </SettingsRow>
         {menuBar.mode === 'custom' && (
           <div className="menubar-spacing" aria-label="Custom menu bar spacing">
@@ -370,50 +434,70 @@ export function MenuBarSettings({ config, snapshot, pins, platform, displayWidth
           </div>
         )}
         <div className="menubar-reset-row">
-          <span>Provider pins stay in their left-to-right order.</span>
+          <span>Keeps your pins and their order.</span>
           <button type="button" onClick={reset}>Reset Menu Bar</button>
         </div>
       </div>
     </section>
   )
-}
+})
+
+const HEADER_STYLES: ReadonlyArray<SegmentOption<DesktopHeaderStyle>> = Object.values(HEADER_STYLE_OPTIONS)
+  .map(({ value, label }) => ({ value, label }))
+
+type DisplayMetric = Config['tray']['displayMetric']
+const MULTI_ACCOUNT_OPTIONS: ReadonlyArray<SegmentOption<DisplayMetric>> = [
+  { value: 'smartHeadroom', label: 'Combined' },
+  { value: 'tightestRemaining', label: 'Peak' },
+]
+
+const GRAPH_RANGE_OPTIONS = DESKTOP_GRAPH_RANGES.map(value => ({ value, label: `${value}d` }))
+const ACTIVE_DOT_OPTIONS: ReadonlyArray<SegmentOption<number>> = [5, 10, 20, 30].map(value => ({ value, label: `${value}m` }))
 
 function updateStatusCopy(update: DesktopUpdateState): string {
-  if (update.status === 'disabled') return 'Automatic updates are available in the installed app'
-  if (update.status === 'unsupported') return 'Updates for this Linux package are managed by your package manager'
-  if (update.status === 'checking') return 'Looking for a newer version…'
+  if (update.status === 'disabled') return 'Updates are off in development builds'
+  if (update.status === 'unsupported') return 'Updates come from your package manager'
+  if (update.status === 'checking') return 'Checking for updates…'
   if (update.status === 'available' || update.status === 'downloading') {
     const progress = update.progressPercent === null ? '' : ` · ${Math.round(update.progressPercent)}%`
     return `Downloading${update.availableVersion ? ` ${update.availableVersion}` : ''}${progress}`
   }
   if (update.status === 'downloaded') return `${update.availableVersion ?? 'An update'} is ready to install`
   if (update.status === 'restarting') return `Restarting to install ${update.availableVersion ?? 'the update'}…`
-  if (update.status === 'error') return update.error ?? 'The last update failed · Try again'
-  return 'Checks automatically after launch and every hour'
+  if (update.status === 'error') return 'Last update failed'
+  return 'Checks hourly'
 }
 
 function launchAtLoginHint(loginItem: DesktopState['loginItem'], requested: boolean): string {
   if (loginItem.status === 'development') return 'Available in the installed app'
   if (loginItem.status === 'unsupported') return 'Available on macOS and Windows'
   if (loginItem.status === 'requires-approval') return 'Allow Tokmon in System Settings → General → Login Items'
-  if (loginItem.status === 'not-found') return 'Reinstall Tokmon, then try again'
-  if (loginItem.status === 'error') return loginItem.error ?? 'Couldn’t update the system login item'
-  if (requested && !loginItem.enabled) return 'Disabled in system startup settings'
-  return loginItem.enabled ? 'Starts silently after sign-in' : 'Start Tokmon silently after sign-in'
+  if (loginItem.status === 'not-found') return 'Move Tokmon to Applications, reopen it, then turn this on'
+  if (loginItem.status === 'error') return loginItem.error ?? 'Couldn’t update the login item'
+  if (requested && !loginItem.enabled) return 'Turned off in System Settings → General → Login Items'
+  return 'Opens in the menu bar when you log in'
 }
 
-export function DesktopSettings({ config, update, loginItem, appVersion, daemon, onPatch, onBack, onDashboard, onCheckUpdates }: {
+export const DesktopSettings = React.memo(function DesktopSettings({
+  config, headerStyle, update, loginItem, appVersion, daemon, onHeaderStyleChange, onPatch, onBack, onCheckUpdates,
+}: {
   config: Config
+  /** The popover's local-first header layout, shared with the overview header. */
+  headerStyle: DesktopHeaderStyle
+  onHeaderStyleChange(style: DesktopHeaderStyle): void
   update: DesktopUpdateState
   loginItem: DesktopState['loginItem']
   appVersion: string
   daemon: DesktopState['daemon']
   onPatch(mutate: (config: Config) => Config): void
   onBack(): void
-  onDashboard(): void
   onCheckUpdates(): void
 }) {
-  const service = daemonLabel(daemon)
+  // Refresh the OS login-item status only when this page opens, rather than on every
+  // tray click, so the hint below reflects System Settings changes made meanwhile.
+  React.useEffect(() => {
+    void window.tokmon.syncLoginItem?.().catch(() => {})
+  }, [])
   const loginItemUnavailable = loginItem.status === 'development' || loginItem.status === 'unsupported'
   const updateBusy = update.status === 'checking' || update.status === 'available' || update.status === 'downloading' || update.status === 'restarting'
   const updateDisabled = update.status === 'disabled' || update.status === 'unsupported' || updateBusy || update.status === 'downloaded'
@@ -428,59 +512,90 @@ export function DesktopSettings({ config, update, loginItem, appVersion, daemon,
       : update.status === 'available' || update.status === 'downloading'
         ? `Downloading${update.progressPercent === null ? '…' : ` ${Math.round(update.progressPercent)}%`}`
         : update.status === 'error' ? 'Try Again' : 'Check for Updates'
+  const attached = daemon?.role === 'attached'
+  const loginHint = launchAtLoginHint(loginItem, config.tray.launchAtLogin)
   return (
     <section className="settings-view" aria-label="Desktop settings">
       <SettingsHeader title="Desktop App" backLabel="Settings" onBack={onBack} />
-      <div className="settings-list">
-        <SettingsRow label="Privacy mode" hint={`Hide account identity · ${config.privacyToggleKey.toUpperCase()}`}>
-          <Toggle value={config.privacyMode} label="Privacy mode" onChange={value => onPatch(next => ({ ...next, privacyMode: value }))} />
-        </SettingsRow>
-        <SettingsRow label="Provider summary" hint="Smart pools accounts · highest usage shows one account">
-          <span className="segmented" role="radiogroup" aria-label="Provider summary">
-            <button type="button" role="radio" aria-checked={config.tray.displayMetric === 'smartHeadroom'} data-active={config.tray.displayMetric === 'smartHeadroom'} onClick={() => onPatch(next => ({ ...next, tray: { ...next.tray, displayMetric: 'smartHeadroom' } }))}>Smart</button>
-            <button type="button" role="radio" aria-checked={config.tray.displayMetric === 'tightestRemaining'} data-active={config.tray.displayMetric === 'tightestRemaining'} onClick={() => onPatch(next => ({ ...next, tray: { ...next.tray, displayMetric: 'tightestRemaining' } }))}>Highest usage</button>
-          </span>
-        </SettingsRow>
-        <SettingsRow label="Graph range" hint="Trailing spend activity">
-          <span className="segmented" role="radiogroup" aria-label="Graph range">
-            {DESKTOP_GRAPH_RANGES.map(value => <button
-              key={value} type="button" role="radio" aria-checked={config.desktop.graphRangeDays === value}
-              data-active={config.desktop.graphRangeDays === value}
-              onClick={() => onPatch(next => ({ ...next, desktop: { ...next.desktop, graphRangeDays: value } }))}
-            >{value}d</button>)}
-          </span>
-        </SettingsRow>
-        <SettingsRow label="Active window" hint="Recent usage emphasis">
-          <span className="segmented" role="radiogroup" aria-label="Active window">{[5, 10, 20, 30].map(value => <button key={value} type="button" role="radio" aria-checked={config.tray.activeTimeoutMin === value} data-active={config.tray.activeTimeoutMin === value} onClick={() => onPatch(next => ({ ...next, tray: { ...next.tray, activeTimeoutMin: value } }))}>{value}m</button>)}</span>
-        </SettingsRow>
-        <SettingsRow label="Launch at login" hint={launchAtLoginHint(loginItem, config.tray.launchAtLogin)}>
-          <Toggle
-            value={config.tray.launchAtLogin}
-            label="Launch at login"
-            disabled={loginItemUnavailable}
-            onChange={value => onPatch(next => ({ ...next, tray: { ...next.tray, launchAtLogin: value } }))}
-          />
-        </SettingsRow>
-        <div className="desktop-app-actions" aria-label="Application actions">
-          <span className="desktop-app-version">
-            <b>Tokmon {appVersion}</b>
-            <small>{updateStatusCopy(update)}</small>
-            {service && <small>{service}</small>}
-          </span>
-          <span className="desktop-action-buttons">
+      <div className="settings-list settings-list--grouped">
+        <SettingsGroup label="Display">
+          <SettingsRow label="Header style" hint={HEADER_STYLE_OPTIONS[headerStyle].hint} stacked>
+            <Segmented
+              className="segmented--fill" label="Header style" value={headerStyle} options={HEADER_STYLES}
+              onChange={onHeaderStyleChange}
+            />
+          </SettingsRow>
+          <SettingsRow label="Hide account names" hint="Shows initials instead of emails">
+            <span className="settings-inline">
+              <kbd className="settings-kbd" title="Privacy shortcut">{config.privacyToggleKey.toUpperCase()}</kbd>
+              <Toggle value={config.privacyMode} label="Hide account names" onChange={value => onPatch(next => ({ ...next, privacyMode: value }))} />
+            </span>
+          </SettingsRow>
+          <SettingsRow
+            label="Multi-account number"
+            hint={config.tray.displayMetric === 'smartHeadroom' ? 'Pools headroom across accounts' : 'Shows the most-used account'}
+          >
+            <Segmented
+              label="Multi-account number" value={config.tray.displayMetric} options={MULTI_ACCOUNT_OPTIONS}
+              onChange={displayMetric => onPatch(next => ({ ...next, tray: { ...next.tray, displayMetric } }))}
+            />
+          </SettingsRow>
+          <SettingsRow label="Graph range">
+            <Segmented
+              label="Graph range" value={config.desktop.graphRangeDays} options={GRAPH_RANGE_OPTIONS}
+              onChange={graphRangeDays => onPatch(next => ({ ...next, desktop: { ...next.desktop, graphRangeDays } }))}
+            />
+          </SettingsRow>
+          <SettingsRow label="Active dot" hint="Marks an account active after its last request" stacked>
+            <Segmented
+              className="segmented--fill" label="Active dot" value={config.tray.activeTimeoutMin} options={ACTIVE_DOT_OPTIONS}
+              onChange={activeTimeoutMin => onPatch(next => ({ ...next, tray: { ...next.tray, activeTimeoutMin } }))}
+            />
+          </SettingsRow>
+        </SettingsGroup>
+        <SettingsGroup label="Startup">
+          <SettingsRow label="Launch at login" hint={loginHint}>
+            <Toggle
+              value={config.tray.launchAtLogin}
+              label="Launch at login"
+              disabled={loginItemUnavailable}
+              onChange={value => onPatch(next => ({ ...next, tray: { ...next.tray, launchAtLogin: value } }))}
+            />
+          </SettingsRow>
+        </SettingsGroup>
+        <SettingsGroup label="About">
+          <div className="settings-about" aria-label="Application version and updates">
+            <span className="desktop-app-version">
+              <b>Tokmon {appVersion}</b>
+              <small
+                data-state={update.status}
+                title={update.status === 'error' && update.error ? update.error : undefined}
+              >{updateStatusCopy(update)}</small>
+            </span>
             <button
               type="button" className="check-updates" disabled={updateDisabled}
               onClick={onCheckUpdates}
             >{updateLabel}</button>
-          </span>
-        </div>
+          </div>
+          {daemon && (
+            <details className="settings-diagnostics" open={attached || undefined}>
+              <summary>{attached
+                ? daemon.ownerKind === 'cli' ? 'Using the Tokmon CLI’s background service' : 'Using another Tokmon app’s background service'
+                : 'Diagnostics'}</summary>
+              <dl>
+                {daemonDiagnostics(daemon).map(({ label, value }) => (
+                  <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+                ))}
+              </dl>
+            </details>
+          )}
+        </SettingsGroup>
       </div>
-      <button type="button" className="manage-settings" onClick={onDashboard}>Manage all settings…</button>
     </section>
   )
-}
+})
 
-export function ProvidersSettings({ config, snapshot, onPatch, onBack, onDashboard }: {
+export const ProvidersSettings = React.memo(function ProvidersSettings({ config, snapshot, onPatch, onBack, onDashboard }: {
   config: Config
   snapshot: WebSnapshot
   onPatch(mutate: (config: Config) => Config): void
@@ -517,7 +632,7 @@ export function ProvidersSettings({ config, snapshot, onPatch, onBack, onDashboa
       <SettingsHeader title="Providers & Accounts" backLabel="Settings" onBack={onBack} />
       <div className="settings-list">
         <div className="settings-subsection">
-          <span><b>Track these providers</b><small>Turn a provider off everywhere without deleting its accounts, pins, or card preferences.</small></span>
+          <span><b>Track these providers</b><small>Hide a provider everywhere. Accounts and pins are kept.</small></span>
           <div className="provider-switches">
             {PROVIDER_ORDER.map(providerId => {
               const enabled = !config.disabledProviders.includes(providerId)
@@ -577,7 +692,7 @@ export function ProvidersSettings({ config, snapshot, onPatch, onBack, onDashboa
         </div>
         <div className="settings-subsection-heading">
           <b>Automatic discovery</b>
-          <small>Advanced scan policy. Use Remove above when you only want to stop tracking one account.</small>
+          <small>To stop tracking one account, use Remove above.</small>
         </div>
         <SettingsRow label="Discover accounts" hint="Turning this off hides every detected account; manual accounts remain">
           <Toggle
@@ -602,7 +717,7 @@ export function ProvidersSettings({ config, snapshot, onPatch, onBack, onDashboa
           </span>
         </SettingsRow>
       </div>
-      <button type="button" className="manage-settings" onClick={onDashboard}>Open full account editor…</button>
+      <button type="button" className="manage-settings" onClick={onDashboard}>Add or edit accounts in Dashboard ↗</button>
     </section>
   )
-}
+})

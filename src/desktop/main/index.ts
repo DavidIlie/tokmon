@@ -1,4 +1,4 @@
-import { app, Menu, nativeImage, nativeTheme, powerMonitor, screen, shell, Tray, type MenuItemConstructorOptions } from 'electron'
+import { app, Menu, nativeTheme, powerMonitor, screen, shell, Tray, type MenuItemConstructorOptions } from 'electron'
 import updaterPackage from 'electron-updater'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -7,9 +7,11 @@ import { withTimeout } from '../../async'
 import { DEFAULT_APPEARANCE, resolveTheme } from '../../theme'
 import { usageFromHeadroom } from '../../usage-semantics'
 import { formatCompactTokens } from '../../shared/format'
-import { createDaemonRpcClient, type DaemonRpcClient } from '../../client/daemon-rpc-client'
+import { createDaemonRpcClient, type DaemonRpcClient, type RpcConnState } from '../../client/daemon-rpc-client'
+import { createInProcessDaemonClient } from '../../client/in-process-daemon-client'
+import { RPC_MSGPACK_CAPABILITY, SNAPSHOT_PROJECTION_CAPABILITY } from '../../rpc/contract'
 import { acquireOrAttachDaemon, type DaemonController } from '../../web/daemon-controller'
-import { DesktopStateStore, trayStripPayloadMatchesState } from './desktop-state'
+import { DesktopStateStore } from './desktop-state'
 import { DesktopUpdaterController, type DesktopAutoUpdater } from './desktop-updater'
 import { desktopIdentity, desktopUserDataPath, resolveDesktopChannel } from './desktop-runtime'
 import { readDesktopLoginItem, setDesktopLoginItem } from './desktop-login-item'
@@ -18,8 +20,8 @@ import { createPopoverWindow } from './popover-window'
 import { effectiveSystemMode, electronThemeSource } from './native-theme'
 import { activeAccountIds, promotionAccounts, providerTooltipLine, tightestQuota } from './presentation'
 import { selectPromotedAccounts, type PromotionState } from './promotion'
-import { createTrayIcon } from './tray-icon'
-import { TrayStripLifecycle } from './tray-strip-lifecycle'
+import { createTrayIcon, createTrayStripImage } from './tray-icon'
+import { MenuBarStripRasterizer } from './tray-strip-raster'
 import { disconnectedMenuBarTitle, menuBarTitle } from './tray-presentation'
 import { providerTodayTokens, resolveProviderPins, severity } from '../shared/presentation'
 import { DESKTOP_DOWNLOAD_URL, type DesktopUpdateState } from '../shared/desktop-contract'
@@ -150,15 +152,21 @@ async function bootstrap(): Promise<void> {
     tray.setTitle(value)
   }
   let lastFallbackIcon: string | null = null
+  /** Paint key of the main-painted macOS strip currently in the status item, or null. */
+  let lastStripKey: string | null = null
   const setFallbackIcon = (usage: number | null, critical: boolean, ready: boolean) => {
     const key = `${usage}:${critical}:${ready}`
     if (key === lastFallbackIcon) return
     lastFallbackIcon = key
+    lastStripKey = null
     tray.setImage(createTrayIcon(usage, critical, ready))
   }
   setToolTip(`${identity.appName} — connecting to daemon`)
   if (process.platform === 'darwin') setTitle('')
-  const popover = createPopoverWindow(tray, rendererUrl, initialTheme.tokens.chrome)
+  const popover = createPopoverWindow(tray, rendererUrl, initialTheme.tokens.chrome, {
+    // Flush state held back while closed so the first frame is current.
+    onBeforeShow: () => state.setVisible(true),
+  })
   state.addTarget(popover.window.webContents)
 
   const currentDisplayWidth = () => {
@@ -201,12 +209,53 @@ async function bootstrap(): Promise<void> {
   let reconnectFailures = 0
   let unsubSnapshot: (() => void) | null = null
   let unsubConfig: (() => void) | null = null
-  const trayStrip = new TrayStripLifecycle()
+  const stripRasterizer = new MenuBarStripRasterizer()
 
-  const applyLaunchAtLogin = (enabled: boolean) => {
-    state.update({
-      loginItem: setDesktopLoginItem(app, process.platform, channel, enabled),
-    })
+  // Reconciling the OS login item is a native round-trip (SMAppService on
+  // macOS). Do it at startup, when the requested value changes, and when
+  // Settings asks — never on every tray click or config push. Transient OS
+  // errors clear the cache so the next config update retries cleanly.
+  let lastLoginItemRequested: boolean | null = null
+  const applyLaunchAtLogin = (enabled: boolean, force = false) => {
+    if (!force && lastLoginItemRequested === enabled) return
+    const loginItem = setDesktopLoginItem(app, process.platform, channel, enabled)
+    lastLoginItemRequested = loginItem.status === 'error' ? null : enabled
+    state.update({ loginItem })
+  }
+  const syncLoginItem = () => {
+    const requested = state.get().config?.tray.launchAtLogin
+    if (requested === undefined) {
+      state.update({ loginItem: readDesktopLoginItem(app, process.platform, channel) })
+    } else {
+      applyLaunchAtLogin(requested, true)
+    }
+    return state.get().loginItem
+  }
+
+  /** Paint the composed macOS strip in main. False → caller shows the fallback icon. */
+  const paintMenuBarStrip = (pins: readonly string[], ready: boolean): boolean => {
+    const current = state.get()
+    if (process.platform !== 'darwin' || pins.length === 0 || !current.snapshot || !current.config) return false
+    let strip
+    try {
+      strip = stripRasterizer.render({
+        snapshot: current.snapshot,
+        config: current.config,
+        pins,
+        displayWidthPt: current.displayWidthPt,
+        updateReady: ready,
+      })
+    } catch (error) {
+      console.error('[tokmon] menu-bar strip paint failed', error)
+      return false
+    }
+    if (!strip) return false
+    if (strip.paintKey !== lastStripKey) {
+      tray.setImage(createTrayStripImage(strip))
+      lastStripKey = strip.paintKey
+      lastFallbackIcon = null
+    }
+    return true
   }
 
   // Provider-scoped pins (menu-bar order, ≤MAX_PINS), migrated from legacy account pins.
@@ -215,8 +264,6 @@ async function bootstrap(): Promise<void> {
     if (!current.snapshot || !current.config) return []
     return resolveProviderPins(current.config, current.snapshot)
   }
-
-  const currentPinSignature = () => validPinnedProviders().join(String.fromCharCode(0))
 
   const clearReconnectTimer = () => {
     if (!reconnectTimer) return
@@ -227,14 +274,16 @@ async function bootstrap(): Promise<void> {
   const showDisconnectedPresentation = (error: unknown = null) => {
     const failed = error !== null
     const ready = updateReady(state.get().update)
-    if (!trayStrip.hasComposedImage) setFallbackIcon(null, failed, ready)
+    // A transient reconnect keeps the last strip rather than collapsing its width.
+    const stripShown = lastStripKey !== null
+    if (!stripShown) setFallbackIcon(null, failed, ready)
     const updateLine = updateTooltipLine(identity.appName, state.get().update)
     const connectionLine = failed
       ? `${identity.appName} — daemon unavailable\n${error instanceof Error ? error.message : String(error)}`
       : `${identity.appName} — connecting to daemon`
     setToolTip(updateLine ? `${updateLine}\n${connectionLine}` : connectionLine)
     if (process.platform === 'darwin') {
-      setTitle(trayStrip.hasComposedImage ? '' : disconnectedMenuBarTitle(failed, ready))
+      setTitle(stripShown ? '' : disconnectedMenuBarTitle(failed, ready))
     }
   }
 
@@ -260,13 +309,12 @@ async function bootstrap(): Promise<void> {
     const usage = usageFromHeadroom(remaining)
     const critical = isCritical(remaining)
     const ready = updateReady(current.update)
-    const pinSignature = currentPinSignature()
-    trayStrip.observePinSignature(pinSignature)
-    if (!trayStrip.hasComposedImage) setFallbackIcon(usage, critical, ready)
+    const pinnedProviders = validPinnedProviders()
+    const stripPainted = paintMenuBarStrip(pinnedProviders, ready)
+    if (!stripPainted) setFallbackIcon(usage, critical, ready)
 
     // Tooltip: one honest line per described provider (pinned first, else the promoted
     // providers), each naming its representative account/window/severity/reset in words.
-    const pinnedProviders = validPinnedProviders()
     const promotedProviders = [...selected.slots, ...selected.overflow]
       .map(id => snapshot.accounts.find(candidate => candidate.id === id)?.providerId)
       .filter((id): id is NonNullable<typeof id> => id !== undefined)
@@ -291,15 +339,11 @@ async function bootstrap(): Promise<void> {
       const alternate = config.tray.menuBarValue === 'todayTokens'
         ? formatCompactTokens(providerTodayTokens(fallbackAccounts))
         : undefined
-      setTitle(trayStrip.hasComposedImage ? '' : menuBarTitle(config.tray.showMenuBarText, usage, critical, alternate, ready))
+      setTitle(stripPainted ? '' : menuBarTitle(config.tray.showMenuBarText, usage, critical, alternate, ready))
     }
   }
 
-  repaintPresentation = () => {
-    // Keep the last validated pixels until React supplies the replacement.
-    // Main-process signature validation prevents stale pixels being accepted.
-    updatePresentation()
-  }
+  repaintPresentation = () => updatePresentation()
   updater.start()
 
   let installQuitTimer: ReturnType<typeof setTimeout> | null = null
@@ -330,6 +374,7 @@ async function bootstrap(): Promise<void> {
     unsubConfig?.()
     unsubSnapshot = null
     unsubConfig = null
+    state.resetConfigSession()
     state.update({ daemon: null })
     await withTimeout((async () => {
       await activeRpc?.close().catch(() => {})
@@ -380,41 +425,61 @@ async function bootstrap(): Promise<void> {
             channel: controller.lock.channel,
           },
         })
-        const client = createDaemonRpcClient(controller.baseUrl, {
-          transport: 'node',
-          reconnectAttempts: 8,
-          onConn: (connection, error) => {
-            if (connection === 'closed' || closing || client !== rpc) return
-            state.connection(connection, error)
-            if (connection === 'live') {
-              reconnectFailures = 0
-              clearReconnectTimer()
-              updatePresentation()
-            } else if (connection === 'error') {
-              reconnectFailures += 1
-              showDisconnectedPresentation(error)
-              scheduleReconnect(connectDaemon)
-            }
-          },
-        })
+        let client: DaemonRpcClient | null = null
+        const onConn = (connection: RpcConnState, error?: unknown) => {
+          if (connection === 'closed' || closing || client === null || client !== rpc) return
+          state.connection(connection, error)
+          if (connection === 'live') {
+            reconnectFailures = 0
+            clearReconnectTimer()
+            updatePresentation()
+          } else if (connection === 'error') {
+            reconnectFailures += 1
+            showDisconnectedPresentation(error)
+            scheduleReconnect(connectDaemon)
+          }
+        }
+        const capabilities = controller.lock.capabilities ?? []
+        state.resetConfigSession()
+        // Owning the engine in-process: skip loopback WebSocket framing,
+        // serialization and schema decoding entirely.
+        client = controller.role === 'owner' && controller.local
+          ? createInProcessDaemonClient(controller.local.engine, controller.local.state, {
+              onConn,
+              snapshotSurface: 'desktop',
+              runConfigWrite: controller.local.runConfigWrite,
+            })
+          : createDaemonRpcClient(controller.baseUrl, {
+              transport: 'node',
+              reconnectAttempts: 8,
+              onConn,
+              encoding: capabilities.includes(RPC_MSGPACK_CAPABILITY) ? 'msgpack' : 'json',
+              // Older daemons predate the projection; main projects locally either way.
+              ...(capabilities.includes(SNAPSHOT_PROJECTION_CAPABILITY) ? { snapshotSurface: 'desktop' as const } : {}),
+            })
         rpc = client
         unsubSnapshot = client.subscribeSnapshot(snapshot => {
+          if (client !== rpc) return
           state.snapshot(snapshot)
           updatePresentation()
         })
         unsubConfig = client.subscribeConfig(configState => {
-          state.config(configState.config, configState.config.revision)
+          if (client !== rpc) return
+          if (!state.config(configState.config, configState.config.revision)) return
           applyAppearance(configState.config.appearance)
           applyLaunchAtLogin(configState.config.tray.launchAtLogin)
           updatePresentation()
         })
         await client.getConfig()
           .then(value => {
-            state.config(value.config, value.config.revision)
+            if (client !== rpc) return
+            if (!state.config(value.config, value.config.revision)) return
             applyAppearance(value.config.appearance)
             applyLaunchAtLogin(value.config.tray.launchAtLogin)
+            updatePresentation()
           })
           .catch(error => {
+            if (client !== rpc) return
             state.connection('error', error)
             reconnectFailures += 1
             showDisconnectedPresentation(error)
@@ -456,46 +521,17 @@ async function bootstrap(): Promise<void> {
     onConfig: config => {
       applyAppearance(config.appearance)
       applyLaunchAtLogin(config.tray.launchAtLogin)
+      updatePresentation()
     },
-    onTrayStrip: payload => {
-      if (process.platform !== 'darwin') return true
-      // The renderer painted from the state it was last sent, which trails
-      // state.get() while closed-popover snapshot pushes are coalesced.
-      const current = state.delivered()
-      const pinSignature = current.snapshot && current.config
-        ? resolveProviderPins(current.config, current.snapshot).join(String.fromCharCode(0))
-        : ''
-      if (!trayStripPayloadMatchesState(payload, current, pinSignature)) return false
-      const decode = (dataUrl: string) => Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64')
-      // Both representations so non-Retina externals get a crisp 1× rather than a downscale.
-      const image = nativeImage.createEmpty()
-      image.addRepresentation({ scaleFactor: 1, buffer: decode(payload.dataUrl1x) })
-      image.addRepresentation({ scaleFactor: 2, buffer: decode(payload.dataUrl2x) })
-      if (image.isEmpty()) return false
-      // Sanity-check the 2× bitmap against the declared logical width; reject a mismatch.
-      const size = image.getSize()
-      if (size.width === 0 || Math.abs(size.width - payload.logicalWidth) > 2) return false
-      image.setTemplateImage(true)
-      tray.setImage(image)
-      lastFallbackIcon = null
-      setTitle('')
-      trayStrip.accept()
-      return true
-    },
+    syncLoginItem,
+    // Main paints the strip; acknowledge legacy renderer paints so they stop retrying.
+    onTrayStrip: () => true,
   })
 
   popover.window.on('show', () => state.setVisible(true))
   popover.window.on('hide', () => state.setVisible(false))
 
-  tray.on('click', (_event, bounds) => {
-    const requested = state.get().config?.tray.launchAtLogin
-    if (requested === undefined) {
-      state.update({ loginItem: readDesktopLoginItem(app, process.platform, channel) })
-    } else {
-      applyLaunchAtLogin(requested)
-    }
-    popover.toggle(bounds)
-  })
+  tray.on('click', (_event, bounds) => popover.toggle(bounds))
   tray.on('right-click', () => {
     const current = state.get()
     const connected = rpc !== null && daemon !== null
@@ -554,7 +590,6 @@ async function bootstrap(): Promise<void> {
   popover.window.webContents.on('render-process-gone', (_event, details) => {
     if (closing || details.reason === 'clean-exit') return
     console.error('[tokmon] renderer process gone', details.reason)
-    trayStrip.reset()
     popover.window.webContents.reload()
   })
 

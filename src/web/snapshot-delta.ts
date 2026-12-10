@@ -50,23 +50,21 @@ interface SectionFingerprint {
 
 const sectionFingerprints = new WeakMap<object, SectionFingerprint>()
 
-function fnv1a(value: string, seed: number): number {
-  let hash = seed >>> 0
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i)
-    hash = Math.imul(hash, 0x01000193)
-  }
-  return hash >>> 0
-}
-
 function fingerprintOf(section: object): SectionFingerprint {
   const cached = sectionFingerprints.get(section)
   if (cached) return cached
   const json = JSON.stringify(section)
+  let hashLo = 0x811c9dc5 >>> 0
+  let hashHi = 0xcbf29ce4 >>> 0
+  for (let i = 0; i < json.length; i++) {
+    const code = json.charCodeAt(i)
+    hashLo = Math.imul(hashLo ^ code, 0x01000193)
+    hashHi = Math.imul(hashHi ^ code, 0x01000193)
+  }
   const fingerprint: SectionFingerprint = {
     length: json.length,
-    hashLo: fnv1a(json, 0x811c9dc5),
-    hashHi: fnv1a(json, 0xcbf29ce4),
+    hashLo: hashLo >>> 0,
+    hashHi: hashHi >>> 0,
   }
   sectionFingerprints.set(section, fingerprint)
   return fingerprint
@@ -82,6 +80,11 @@ function sameSection(left: object | null, right: object | null): boolean {
 
 type Shell = Omit<WebAccount, 'dashboard' | 'table' | 'billing'>
 
+interface CachedShell {
+  readonly shell: Shell
+  readonly json: string
+}
+
 function shellOf(account: WebAccount): Shell {
   const { dashboard: _dashboard, table: _table, billing: _billing, ...shell } = account
   return shell
@@ -89,34 +92,82 @@ function shellOf(account: WebAccount): Shell {
 
 // Shared across subscriptions like sectionFingerprints: account objects are
 // rebuilt once per engine snapshot and shared to every subscriber, so N
-// clients stringify each shell once per tick, not N times.
-const shellJsonCache = new WeakMap<object, string>()
+// clients scrub and stringify each shell once per tick, not N times.
+const shellCache = new WeakMap<WebAccount, CachedShell>()
 
-function shellJsonOf(account: WebAccount): string {
-  const cached = shellJsonCache.get(account)
+function shellEntryOf(account: WebAccount): CachedShell {
+  const cached = shellCache.get(account)
   if (cached) return cached
-  const json = JSON.stringify(shellOf(account))
-  shellJsonCache.set(account, json)
-  return json
+  const shell = scrubUndefinedCached(shellOf(account))
+  const entry: CachedShell = { shell, json: JSON.stringify(shell) }
+  shellCache.set(account, entry)
+  return entry
 }
 
+const scrubCache = new WeakMap<object, unknown>()
+
 /**
- * Strip `undefined`-valued keys at every depth. Schema's optionalKey accepts
- * absence but rejects explicit undefined, and frames carry provider-built
- * objects whose optional keys aren't guaranteed absent. Deliberately NOT a
- * JSON round-trip: JSON.stringify would coerce NaN/Infinity to null, turning
- * a loud encode failure into silently wrong data in NullOr(Finite) fields.
+ * Copy-on-write strip of `undefined`-valued keys at every depth. Schema's
+ * optionalKey accepts absence but rejects explicit undefined, and frames carry
+ * provider-built objects whose optional keys aren't guaranteed absent.
+ * Returns the original object/array reference when no `undefined` keys exist,
+ * caches results per object in a WeakMap so heavy sections are walked once,
+ * and deliberately avoids a JSON round-trip so NaN/Infinity stay untouched
+ * rather than silently coercing to null in NullOr(Finite) fields.
  */
-function scrubUndefined<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(scrubUndefined) as T
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined) out[key] = scrubUndefined(entry)
+export function scrubUndefinedCached<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value
+  const cached = scrubCache.get(value as object)
+  if (cached !== undefined) return cached as T
+
+  if (Array.isArray(value)) {
+    let out: unknown[] | null = null
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i]
+      const scrubbed = scrubUndefinedCached(item)
+      if (out !== null) {
+        out[i] = scrubbed
+      } else if (!Object.is(scrubbed, item)) {
+        out = value.slice(0, i)
+        out[i] = scrubbed
+      }
     }
-    return out as T
+    const result = (out ?? value) as T
+    scrubCache.set(value as object, result)
+    return result
   }
-  return value
+
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  let out: Record<string, unknown> | null = null
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    const entry = record[key]
+    if (entry === undefined) {
+      if (out === null) {
+        out = {}
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j]!
+          out[prevKey] = record[prevKey]
+        }
+      }
+      continue
+    }
+    const scrubbed = scrubUndefinedCached(entry)
+    if (out !== null) {
+      out[key] = scrubbed
+    } else if (!Object.is(scrubbed, entry)) {
+      out = {}
+      for (let j = 0; j < i; j++) {
+        const prevKey = keys[j]!
+        out[prevKey] = record[prevKey]
+      }
+      out[key] = scrubbed
+    }
+  }
+  const result = (out ?? value) as T
+  scrubCache.set(value as object, result)
+  return result
 }
 
 function metaOf(snapshot: WebSnapshot): SnapshotMetaWire {
@@ -151,7 +202,7 @@ export function createSnapshotDeltaEncoder(): SnapshotDeltaEncoder {
   const remember = (snapshot: WebSnapshot): Map<string, EncodedAccountState> => {
     const state = new Map<string, EncodedAccountState>()
     for (const account of snapshot.accounts) {
-      state.set(account.id, { account, shellJson: shellJsonOf(account) })
+      state.set(account.id, { account, shellJson: shellEntryOf(account).json })
     }
     return state
   }
@@ -160,15 +211,15 @@ export function createSnapshotDeltaEncoder(): SnapshotDeltaEncoder {
     next(snapshot) {
       if (previous === null) {
         previous = remember(snapshot)
-        return { _tag: 'init', snapshot: scrubUndefined(snapshot) as unknown as WireSnapshot }
+        return { _tag: 'init', snapshot: scrubUndefinedCached(snapshot) as unknown as WireSnapshot }
       }
 
       const upserts: AccountUpsertWire[] = []
       const nextState = new Map<string, EncodedAccountState>()
       for (const account of snapshot.accounts) {
         const prev = previous.get(account.id)
-        const shellJson = shellJsonOf(account)
-        nextState.set(account.id, { account, shellJson })
+        const shellEntry = shellEntryOf(account)
+        nextState.set(account.id, { account, shellJson: shellEntry.json })
 
         // `?? null`: sections are typed non-undefined but travel from provider
         // code; an undefined would be scrubbed to "unchanged" otherwise.
@@ -178,19 +229,19 @@ export function createSnapshotDeltaEncoder(): SnapshotDeltaEncoder {
         const dashboardChanged = !prev || !sameSection(prev.account.dashboard ?? null, dashboard)
         const tableChanged = !prev || !sameSection(prev.account.table ?? null, table)
         const billingChanged = !prev || !sameSection(prev.account.billing ?? null, billing)
-        const shellChanged = !prev || prev.shellJson !== shellJson
+        const shellChanged = !prev || prev.shellJson !== shellEntry.json
         if (!shellChanged && !dashboardChanged && !tableChanged && !billingChanged) continue
 
         upserts.push({
-          shell: JSON.parse(shellJson),
-          ...(dashboardChanged ? { dashboard } : {}),
-          ...(tableChanged ? { table } : {}),
-          ...(billingChanged ? { billing } : {}),
+          shell: shellEntry.shell,
+          ...(dashboardChanged ? { dashboard: scrubUndefinedCached(dashboard) } : {}),
+          ...(tableChanged ? { table: scrubUndefinedCached(table) } : {}),
+          ...(billingChanged ? { billing: scrubUndefinedCached(billing) } : {}),
         } as AccountUpsertWire)
       }
 
       previous = nextState
-      return scrubUndefined({ _tag: 'delta', meta: metaOf(snapshot), upserts }) as SnapshotEventWire
+      return { _tag: 'delta', meta: scrubUndefinedCached(metaOf(snapshot)), upserts } as SnapshotEventWire
     },
   }
 }
@@ -262,22 +313,11 @@ export function createSnapshotDeltaDecoder(): SnapshotDeltaDecoder {
         intervalMs: meta.intervalMs,
         ...(meta.billingIntervalMs === undefined ? {} : { billingIntervalMs: meta.billingIntervalMs }),
         ...(meta.installedProviders === undefined ? {} : { installedProviders: meta.installedProviders }),
-        providers: meta.providers.map(provider => ({
-          ...provider,
-          ...(provider.headroom !== undefined
-            ? {
-                headroom: {
-                  ...provider.headroom,
-                  activeAccountIds: [...provider.headroom.activeAccountIds],
-                  factors: provider.headroom.factors.map(factor => ({ ...factor })),
-                },
-              }
-            : {}),
-        })),
+        providers: meta.providers as WebSnapshot['providers'],
         accounts: ordered,
         ...(meta.suppressedAccounts === undefined ? {} : { suppressedAccounts: meta.suppressedAccounts }),
         seeded: meta.seeded,
-        peak: meta.peak ? { ...meta.peak } : null,
+        peak: meta.peak as WebSnapshot['peak'],
       } as WebSnapshot
     },
   }

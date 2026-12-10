@@ -7,6 +7,8 @@ import {
   DESKTOP_DOWNLOAD_URL,
   isTrayStripPayload,
   type DashboardPath,
+  type DesktopConfigSaveResult,
+  type DesktopLoginItemState,
   type DesktopRefreshScope,
   type TrayStripPayload,
 } from '../shared/desktop-contract'
@@ -26,9 +28,20 @@ export interface DesktopIpcOptions {
   installUpdate(): Promise<boolean>
   setPopoverHeight(height: number): void
   onConfig?(config: Config): void
-  /** Consume the renderer-painted menu-bar strip (macOS). Absent → strip is ignored. */
-  /** True when the pixels were applied; false when superseded or invalid. */
+  /** Reconcile and report the OS login item; called lazily when Settings opens. */
+  syncLoginItem(): DesktopLoginItemState
+  /**
+   * Legacy renderer-painted strip. Main paints the menu bar itself now; the
+   * channel stays wired so an older renderer build is answered, not rejected.
+   */
   onTrayStrip?(payload: TrayStripPayload): boolean
+}
+
+/** A CAS conflict from either the typed RPC failure or the legacy plain object. */
+function conflictConfig(error: unknown): Config | null {
+  if (!error || typeof error !== 'object' || (error as { kind?: unknown }).kind !== 'conflict') return null
+  const config = (error as { state?: { config?: Config } }).state?.config
+  return config && typeof config === 'object' && Number.isSafeInteger(config.revision) ? config : null
 }
 
 export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
@@ -46,7 +59,8 @@ export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
 
   ipcMain.handle(DESKTOP_CHANNELS.getState, event => {
     assertSender(event)
-    return opts.state.get()
+    // The renderer now holds the full state; later patches start from here.
+    return opts.state.deliverAll()
   })
   ipcMain.handle(DESKTOP_CHANNELS.refresh, async (event, scope: unknown) => {
     assertSender(event)
@@ -60,10 +74,30 @@ export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
     if (!config || typeof config !== 'object' || !Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
       throw new Error('invalid config update')
     }
-    const next = await requireRpc().setConfig({ config: config as Config, expectedRevision: expectedRevision as number })
-    opts.state.config(next.config, next.config.revision)
-    opts.onConfig?.(next.config)
-    return opts.state.get()
+    const rpc = requireRpc()
+    let next: Config
+    try {
+      next = (await rpc.setConfig({ config: config as Config, expectedRevision: expectedRevision as number })).config
+    } catch (error) {
+      const current = conflictConfig(error)
+      if (!current) throw error
+      const result: DesktopConfigSaveResult = { ok: false, conflict: { config: current, configRevision: current.revision } }
+      if (opts.getRpc() !== rpc) return result
+      if (opts.state.config(current, current.revision)) {
+        opts.onConfig?.(current)
+      }
+      return result
+    }
+    const result: DesktopConfigSaveResult = { ok: true, config: next, configRevision: next.revision }
+    if (opts.getRpc() !== rpc) return result
+    if (opts.state.config(next, next.revision)) {
+      opts.onConfig?.(next)
+    }
+    return result
+  })
+  ipcMain.handle(DESKTOP_CHANNELS.syncLoginItem, event => {
+    assertSender(event)
+    return opts.syncLoginItem()
   })
   ipcMain.handle(DESKTOP_CHANNELS.retryConnection, async event => {
     assertSender(event)

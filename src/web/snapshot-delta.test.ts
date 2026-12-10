@@ -6,8 +6,10 @@ import type { WebAccount, WebSnapshot } from './contract'
 import {
   createSnapshotDeltaDecoder,
   createSnapshotDeltaEncoder,
+  scrubUndefinedCached,
   SnapshotDeltaDesyncError,
 } from './snapshot-delta'
+import { hasAccountTableHistory, projectSnapshotForDesktop } from './snapshot-projection'
 
 const encodeEvent = Schema.encodeUnknownSync(SnapshotEventSchema)
 const decodeEvent = Schema.decodeUnknownSync(SnapshotEventSchema)
@@ -240,4 +242,135 @@ test('long stream of mixed mutations stays byte-faithful', () => {
     const decoded = decoder.apply(overWire(encoder.next(current)) as never)
     assert.deepEqual(decoded, current, `tick ${tick} diverged`)
   }
+})
+
+test('scrubUndefinedCached is copy-on-write, caches per object, and preserves NaN/Infinity', () => {
+  const clean = {
+    a: 1,
+    nested: { b: 'ok', arr: [1, 2, 3] },
+    nanValue: Number.NaN,
+    infValue: Number.POSITIVE_INFINITY,
+  }
+  const scrubbedClean = scrubUndefinedCached(clean)
+  assert.equal(scrubbedClean, clean)
+  assert.equal(scrubbedClean.nested, clean.nested)
+  assert.equal(scrubbedClean.nested.arr, clean.nested.arr)
+  assert.ok(Number.isNaN(scrubbedClean.nanValue))
+  assert.equal(scrubbedClean.infValue, Number.POSITIVE_INFINITY)
+
+  const unchangedChild = { keep: true, count: 42 }
+  const dirty = {
+    keep: unchangedChild,
+    dropMe: undefined as string | undefined,
+    nested: { ok: 1, omit: undefined as number | undefined },
+    nanValue: Number.NaN,
+  }
+  const scrubbedDirty = scrubUndefinedCached(dirty)
+  assert.notEqual(scrubbedDirty, dirty)
+  assert.equal(scrubbedDirty.keep, unchangedChild)
+  assert.equal('dropMe' in scrubbedDirty, false)
+  assert.equal('omit' in scrubbedDirty.nested, false)
+  assert.ok(Number.isNaN(scrubbedDirty.nanValue))
+  // Repeated calls return the exact cached scrubbed instance.
+  assert.equal(scrubUndefinedCached(dirty), scrubbedDirty)
+})
+
+test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts on table refresh', () => {
+  const richMetrics = [
+    { label: 'Session', used: 20, limit: 100, format: { kind: 'percent' as const } },
+    { label: 'Weekly', used: 40, limit: 100, format: { kind: 'percent' as const } },
+  ]
+  const quotas = [
+    {
+      key: 'session',
+      label: 'Session',
+      role: 'session' as const,
+      modelId: null,
+      usedPct: 20,
+      remainingPct: 80,
+      resetsAt: null,
+      bounded: true,
+      primary: true,
+      active: true,
+      displayOrder: 0,
+      valueText: '20% used',
+    },
+  ]
+  const series = Array.from({ length: 45 }, (_, i) => i + 1)
+  const makeAccount = (dailyCost: number, includeQuotas: boolean): WebAccount => account(
+    includeQuotas ? 'with-quotas' : 'legacy',
+    {
+      ...(includeQuotas ? { quotas } : {}),
+      dashboard: {
+        ...account('x').dashboard!,
+        series,
+      },
+      table: {
+        daily: [
+          {
+            label: '2026-08-08', models: ['opus'], input: 5, output: 5, cacheCreate: 1,
+            cacheRead: 2, cacheSavings: 0.5, total: 13, cost: dailyCost, count: 2,
+            breakdown: [{ name: 'opus', input: 5, output: 5, cacheCreate: 1, cacheRead: 2, cacheSavings: 0.5, cost: dailyCost, count: 2 }],
+          },
+          {
+            label: '2026-08-07', models: ['sonnet'], input: 4, output: 4, cacheCreate: 0,
+            cacheRead: 1, cacheSavings: 0.1, total: 9, cost: 0.5, count: 1,
+            breakdown: [{ name: 'sonnet', input: 4, output: 4, cacheCreate: 0, cacheRead: 1, cacheSavings: 0.1, cost: 0.5, count: 1 }],
+          },
+        ],
+        weekly: [],
+        monthly: [],
+      },
+      billing: {
+        plan: 'max',
+        metrics: richMetrics,
+        error: null,
+        activity: { series: [1, 2, 3], summary: '3 reqs' },
+        modelSpend: [{ name: 'opus', usd: 12.5, requests: 4 }],
+      },
+    },
+  )
+
+  const snap1: WebSnapshot = {
+    ...snapshot([makeAccount(1, true), makeAccount(1, false)], 1_000),
+    peak: { state: 'peak', label: 'Peak', minutesUntilChange: 30 },
+  }
+  const proj1 = projectSnapshotForDesktop(snap1)
+  assert.equal(projectSnapshotForDesktop(snap1), proj1)
+  assert.equal(proj1.peak, null)
+
+  const [withQuotas, legacy] = proj1.accounts
+  assert.ok(withQuotas && legacy)
+  assert.equal(hasAccountTableHistory(withQuotas), true)
+  assert.equal(withQuotas.table!.daily.length, 1)
+  assert.equal(withQuotas.table!.daily[0]!.breakdown.length, 0)
+  assert.equal(withQuotas.table!.weekly.length, 0)
+  assert.equal(withQuotas.dashboard!.series.length, 30)
+  assert.deepEqual(withQuotas.dashboard!.series, series.slice(-30))
+  assert.equal('activity' in withQuotas.billing!, false)
+  assert.equal('modelSpend' in withQuotas.billing!, false)
+  assert.equal(withQuotas.billing!.metrics.length, 1)
+  // Legacy account without `quotas` keeps full billing.metrics intact while stripping extras.
+  assert.equal(legacy.billing!.metrics.length, 2)
+  assert.equal('activity' in legacy.billing!, false)
+  assert.equal('modelSpend' in legacy.billing!, false)
+
+  // A 5-minute table refresh with updated row values produces an identical sentinel
+  // reference and ZERO delta upserts.
+  const encoder = createSnapshotDeltaEncoder()
+  const decoder = createSnapshotDeltaDecoder()
+  const initFrame = encoder.next(proj1)
+  assert.equal(initFrame._tag, 'init')
+  assert.deepEqual(decoder.apply(overWire(initFrame) as never), proj1)
+
+  const snap2: WebSnapshot = {
+    ...snapshot([makeAccount(999, true), makeAccount(888, false)], 2_000),
+    peak: { state: 'off-peak', label: 'Off-peak', minutesUntilChange: 120 },
+  }
+  const proj2 = projectSnapshotForDesktop(snap2)
+  assert.equal(proj2.accounts[0]!.table, proj1.accounts[0]!.table)
+  const deltaFrame = encoder.next(proj2)
+  assert.equal(deltaFrame._tag, 'delta')
+  assert.equal((deltaFrame as Extract<typeof deltaFrame, { _tag: 'delta' }>).upserts.length, 0)
+  assert.deepEqual(decoder.apply(overWire(deltaFrame) as never), proj2)
 })
