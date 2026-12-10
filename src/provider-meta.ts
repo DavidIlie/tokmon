@@ -12,4 +12,5 @@ export const PROVIDER_META: Record<ProviderId, { name: string; color: string }> 
   antigravity: { name: 'Antigravity', color: 'red' },
   gemini: { name: 'Gemini', color: 'greenBright' },
   grok: { name: 'Grok', color: 'yellowBright' },
+  kimi: { name: 'Kimi Code', color: 'blueBright' },
 }

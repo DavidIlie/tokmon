@@ -12,6 +12,7 @@ import { antigravityCliDir, antigravityDataRoots } from './providers/antigravity
 import { geminiCredsPath, geminiDir } from './providers/gemini/billing'
 import { geminiTmpDir } from './providers/gemini/usage'
 import { grokAuthPaths, grokHomes } from './providers/grok/identity'
+import { kimiConfigPath, kimiCredentialPath, kimiSessionsDir } from './providers/kimi/paths'
 import type { ProviderId } from './providers/types'
 
 export type ProviderLocationKind = 'config' | 'auth' | 'usage' | 'state'
@@ -93,6 +94,13 @@ export async function providerLocations(providerId: ProviderId, homeDir?: string
         ...grokHomes(homeDir).map(path => ['config', path] as [ProviderLocationKind, string]),
         ...grokAuthPaths(homeDir).map(path => ['auth', path] as [ProviderLocationKind, string]),
         ...grokHomes(homeDir).map(path => ['usage', join(path, 'logs')] as [ProviderLocationKind, string]),
+      ]
+      break
+    case 'kimi':
+      candidates = [
+        ['config', kimiConfigPath(homeDir)],
+        ['auth', kimiCredentialPath(homeDir)],
+        ['usage', kimiSessionsDir(homeDir)],
       ]
       break
   }

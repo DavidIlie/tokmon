@@ -8,6 +8,7 @@ import { copilotProvider } from './copilot'
 import { antigravityProvider } from './antigravity'
 import { geminiProvider } from './gemini'
 import { grokProvider } from './grok'
+import { kimiProvider } from './kimi'
 import { installSignals } from './detect'
 
 export * from './types'
@@ -24,6 +25,7 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
   antigravity: antigravityProvider,
   gemini: geminiProvider,
   grok: grokProvider,
+  kimi: kimiProvider,
 }
 
 async function detectWhere(predicate: (id: ProviderId) => Promise<boolean>): Promise<ProviderId[]> {

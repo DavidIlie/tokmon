@@ -1,7 +1,7 @@
 import type { DashboardData, TableData } from '../types'
 import type { QuotaSourceConfig } from '../config-schema'
 
-export const PROVIDER_IDS = ['claude', 'codex', 'cursor', 'copilot', 'pi', 'opencode', 'antigravity', 'gemini', 'grok'] as const
+export const PROVIDER_IDS = ['claude', 'codex', 'cursor', 'copilot', 'pi', 'opencode', 'antigravity', 'gemini', 'grok', 'kimi'] as const
 
 export type ProviderId = typeof PROVIDER_IDS[number]
 

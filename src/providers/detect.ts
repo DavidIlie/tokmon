@@ -114,6 +114,10 @@ export function installSignals(id: ProviderId): boolean {
       ]) || existsSync(join(home, '.grok', 'auth.json'))
         || existsSync(join(home, '.grok', 'sessions'))
         || existsSync(join(home, '.grok', 'logs', 'unified.jsonl'))
+    case 'kimi':
+      return onPath(['kimi']) || anyExists([join(home, '.kimi-code', 'bin', 'kimi')])
+        || existsSync(join(home, '.kimi-code', 'credentials', 'kimi-code.json'))
+        || existsSync(join(home, '.kimi-code', 'sessions'))
     default:
       return false
   }

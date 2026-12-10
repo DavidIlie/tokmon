@@ -16,6 +16,7 @@ offer both; others expose only one side.
 | Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}/conversations/*.db` and `~/.config/antigravity` | Token history decoded from agy CLI and IDE conversation stores, deduplicated across backups by response ID. `ANTIGRAVITY_DATA_DIR` (comma-separated) replaces the default roots |
 | Gemini | `~/.gemini/tmp/**/chats/session-*.json{,l}` plus subagent recordings (and `~/.cache/.gemini/tmp` for macOS sandbox runs) | Token history with dated promotional prices and published long-context tiers |
 | Grok | `~/.grok/sessions/<cwd>/<id>/updates.jsonl` (`GROK_HOME` honored), plus the legacy `~/.grok/logs/unified.jsonl` | Per-model rows from `modelUsage`; uses Grok's billed `costUsdTicks` when stamped, otherwise xAI list prices; fork/resume copies of a turn count once |
+| Kimi Code | `$KIMI_CODE_HOME` or `~/.kimi-code`: `sessions/<workspace>/<session>/agents/<agent>/wire.jsonl` | One row per `usage.record` (main agent and subagents); loop `step.end` and `subagent.completed` echoes are not counted again. Config aliases resolve through `config.toml`; costs are Moonshot list-price estimates, since Kimi Code bills by quota |
 
 ## Quota and billing providers
 
@@ -35,6 +36,7 @@ anything. When a stored sign-in has expired, open the official tool once.
 | Antigravity | `agy usage --json` (agy 1.5.22+); IDE-only installs fall back to the IDE's local sign-in | Gemini and Claude/GPT 5-hour and weekly pools. Older agy builds ask you to run `agy update`. `ANTIGRAVITY_CLI_PATH` picks a specific binary |
 | Gemini | `~/.gemini/oauth_creds.json` | Cloud Code plan and Pro / Flash / Flash Lite quota, read with the same calls Gemini CLI makes |
 | Grok | `grok agent stdio` (`_x.ai/billing`), then the CLI's own billing endpoint with the stored `grok login` token | Weekly/monthly credit percent, per-product shares, on-demand spend, prepaid credits, plan |
+| Kimi Code | `api.kimi.com/coding/v1/usages` (what `/usage` shows) with the CLI's stored `credentials/kimi-code.json` token | 5-hour, weekly and monthly percent, booster wallet. The CLI's token is short-lived and only refreshed while `kimi` runs, so quota goes stale until you open it again. Custom `KIMI_CODE_BASE_URL` endpoints are not read. Kimi's ACP server does not implement ACP's unstable `quota/status` yet |
 
 An expired Gemini access token is renewed in memory from the stored refresh
 token; Tokmon never rewrites `oauth_creds.json`. If that fails, run `gemini`

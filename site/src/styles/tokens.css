@@ -96,6 +96,7 @@
   --p-antigravity: #d75f5f;
   --p-gemini: #af87ff;
   --p-grok: #8d9090;
+  --p-kimi: #67b5ed;
 }
 
 *,
@@ -237,6 +238,7 @@ html[data-theme="phosphor"] {
   --p-antigravity: color-mix(in oklab, var(--accent) 64%, var(--fg-dim));
   --p-gemini: color-mix(in oklab, var(--accent) 92%, var(--fg-dim));
   --p-grok: color-mix(in oklab, var(--accent) 40%, var(--fg-dim));
+  --p-kimi: color-mix(in oklab, var(--accent) 52%, var(--fg-dim));
 }
 
 /* Entrance motion — capped at 200ms, disabled under reduced-motion. */

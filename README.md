@@ -30,7 +30,7 @@ three clients use one local daemon, so their totals, account names, limits, and
 settings stay in sync.
 
 It currently understands Claude Code, Codex, Cursor, Copilot, opencode, pi,
-Antigravity, Gemini, and Grok.
+Antigravity, Gemini, Grok, and Kimi Code.
 
 ## Install
 
@@ -94,6 +94,7 @@ cost history; quota providers expose current plan limits or spend.
 | opencode | `~/.local/share/opencode/opencode.db` | Tokens and the costs recorded by opencode |
 | pi | `~/.pi/agent/sessions/**/*.jsonl` | Tokens and the costs recorded by pi |
 | Grok | `~/.grok/logs/unified.jsonl` and session metadata | Tokens, cost, SuperGrok limits, credits |
+| Kimi Code | `~/.kimi-code/sessions/**/agents/*/wire.jsonl` | Tokens, estimated cost, 5-hour/weekly/monthly limits |
 
 ### Quota and billing
 

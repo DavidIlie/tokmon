@@ -290,7 +290,7 @@ test('codexBilling shares one deadline: a hung CLI still leaves the HTTP fallbac
   const started = Date.now()
   let cliDeadline = 0
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
-    plan_type: 'plus', rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_at: inSeconds(3600) } },
+    plan_type: 'plus', rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_at: Math.floor(started / 1000) + 3600 } },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
   const result = await codexBilling({ id: 'alt', providerId: 'codex', name: 'alt', color: 'blue', homeDir: dir }, {
     budgetMs: 600,
