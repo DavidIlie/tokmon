@@ -1,4 +1,4 @@
-import { detectAccountProviders, PROVIDERS } from '../providers'
+import { accountCapabilities, detectAccountProviders, PROVIDERS } from '../providers'
 import { collectAccounts } from '../accounts'
 import { resolveTimezone } from '../tz'
 import type { Config, DetectedAccountRef } from '../config'
@@ -30,11 +30,12 @@ export async function resolveAccounts(config: Config): Promise<ResolvedAccounts>
   return {
     resolved: accounts.map(a => {
       const p = PROVIDERS[a.providerId]
+      const caps = accountCapabilities(a, p)
       return {
         account: a,
-        hasUsage: a.quotaSource?.kind !== 'cliproxy' && (p.hasUsage || !!p.fetchTable),
-        hasBilling: p.hasBilling && !a.usageOnly,
-        color: colorHex(a.color, PROVIDERS[a.providerId].color),
+        hasUsage: caps.hasUsage,
+        hasBilling: caps.hasBilling,
+        color: colorHex(a.color, p.color),
       }
     }),
     suppressed,
@@ -42,23 +43,20 @@ export async function resolveAccounts(config: Config): Promise<ResolvedAccounts>
 }
 
 export async function fetchAccountSummary(account: Account, tz: string): Promise<DashboardData | null> {
-  if (account.quotaSource?.kind === 'cliproxy') return null
   const p = PROVIDERS[account.providerId]
-  if (!p.fetchSummary) return null
+  if (!accountCapabilities(account, p).hasSummary) return null
   return collectSummary(account, tz)
 }
 
 export async function fetchAccountTable(account: Account, tz: string): Promise<TableData | null> {
-  if (account.quotaSource?.kind === 'cliproxy') return null
   const p = PROVIDERS[account.providerId]
-  if (!p.fetchTable) return null
+  if (!accountCapabilities(account, p).hasTable) return null
   return collectTable(account, tz)
 }
 
 export async function fetchAccountBilling(account: Account, tz: string): Promise<BillingResult | null> {
-  if (account.usageOnly) return null
   const p = PROVIDERS[account.providerId]
-  if (!p.fetchBilling) return null
+  if (!accountCapabilities(account, p).hasBilling || !p.fetchBilling) return null
   return p.fetchBilling(account, tz)
 }
 

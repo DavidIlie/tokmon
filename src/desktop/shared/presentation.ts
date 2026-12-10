@@ -4,7 +4,7 @@ import { aggregateDashboardData } from '../../dashboard-data'
 import { formatCurrency, formatTokens, resetParts } from '../../shared/format'
 import type { DesktopState } from './desktop-contract'
 import type { DashboardData } from '../../types'
-import { billingStatus, deriveQuotaView, headroomContributorIds, percentText, resolveQuotaViews, staleAfterMs, type HeadroomView, type QuotaView } from '../../usage-semantics'
+import { billingStatus, deriveQuotaView, headroomContributorIds, percentText, resolveQuotaViews, staleAfterMs, tightestQuotaView, type HeadroomView, type QuotaView } from '../../usage-semantics'
 
 // ── Severity ─────────────────────────────────────────────────────────────────
 // The availability band + text tag are single-sourced in usage-semantics so the
@@ -58,14 +58,24 @@ export function accountQuotas(account: WebAccount): Quota[] {
  * canonical soonest-reset/key order shared with main and the daemon.
  */
 export function tightestQuota(quotas: readonly Quota[]): Quota | null {
-  const best = quotas.filter(quota => quota.remaining !== null).sort((a, b) =>
-    a.remaining! - b.remaining!
-    || (a.resetsAt ?? Infinity) - (b.resetsAt ?? Infinity)
-    || a.key.localeCompare(b.key),
-  )[0] ?? null
+  const best = tightestQuotaView(quotas.map((q, displayOrder) => ({
+    key: q.key,
+    label: q.label,
+    role: 'other',
+    modelId: null,
+    active: true,
+    usedPct: q.used,
+    remainingPct: q.remaining,
+    resetsAt: q.resetsAt,
+    primary: q.primary,
+    bounded: q.bounded,
+    valueText: q.valueText,
+    displayOrder,
+  })))
+  if (best) return quotas.find(q => q.key === best.key) ?? null
   // No bounded metric at all: fall back to the first value-only quota so the headline
   // still names something, rather than rendering an empty ring with no context.
-  return best ?? quotas[0] ?? null
+  return quotas[0] ?? null
 }
 
 // ── Honest provider representative (never averages or pools) ──────────────────
@@ -302,7 +312,7 @@ export function groupByProvider(snapshot: WebSnapshot): ProviderGroup[] {
 
 // ── Activity (emphasis only — never reorders, never touches pins) ─────────────
 export function isActive(account: WebAccount, activeTimeoutMin: number, now: number): boolean {
-  return account.lastActivityAt !== null && now - account.lastActivityAt <= activeTimeoutMin * 60_000
+  return !account.usageOnly && account.lastActivityAt !== null && now - account.lastActivityAt <= activeTimeoutMin * 60_000
 }
 
 export function activeSince(account: WebAccount, now: number): string {

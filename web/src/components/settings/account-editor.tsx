@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   sanitizeTyped,
-  COLOR_PALETTE, PROVIDER_META, PROVIDER_ORDER,
+  COLOR_PALETTE, PROVIDER_META, PROVIDER_ORDER, providerSupportsQuotaSources,
   type Account,
 } from '@shared'
 import { listDir, type FsListing } from '../../lib/config-client'
@@ -60,7 +60,7 @@ export function AccountEditor({ editor, accounts, onChange, onCancel, onSubmit }
                 const meta = PROVIDER_META[pid]
                 return (
                   <button key={pid} type="button"
-                    onClick={() => onChange({ ...editor, providerId: pid, ...(pid !== 'claude' && pid !== 'codex' ? { sourceKind: undefined, quotaUrl: '', apiKeyEnv: '' } : {}) })}
+                    onClick={() => onChange({ ...editor, providerId: pid, ...(!providerSupportsQuotaSources(pid) ? { sourceKind: undefined, quotaUrl: '', apiKeyEnv: '' } : {}) })}
                     aria-pressed={sel}
                     className={`flex items-center gap-1.5 rounded border px-2 py-1 text-xs transition ${FOCUS_RING} ${
                       sel ? 'border-line-2 bg-bg-3 text-fg-bright' : 'border-line text-fg-dim hover:text-fg'
@@ -89,7 +89,7 @@ export function AccountEditor({ editor, accounts, onChange, onCancel, onSubmit }
             />
           </Field>
 
-          {(editor.providerId === 'claude' || editor.providerId === 'codex') && (
+          {providerSupportsQuotaSources(editor.providerId) && (
             <Field label="Quota source" hint="Choose a provider-compatible endpoint or a specific CLIProxy subscription">
               <div className="flex gap-2">
                 <Button variant={!editor.sourceKind ? 'primary' : 'secondary'} onClick={() => onChange({ ...editor, sourceKind: undefined, quotaUrl: '', apiKeyEnv: '' })}>Provider / custom URL</Button>

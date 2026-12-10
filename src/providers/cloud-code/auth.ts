@@ -1,9 +1,9 @@
 import { readFile, readdir, realpath, stat } from 'node:fs/promises'
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { readJson } from '../../http'
+import { resolveBinary, runBounded } from '../_shared/binary'
 
 const GOOGLE_OAUTH_URL = 'https://oauth2.googleapis.com/token'
 
@@ -15,10 +15,11 @@ interface GoogleOAuthClient {
   clientId: string
   clientSecret: string
 }
-// Only a *successful* discovery is memoized.  A transient failure (gemini-cli
-// not installed yet, spawnSync timeout under load) must be retried on the next
-// call, or one blip permanently breaks token refresh in the long-running daemon.
+// A successful discovery is cached indefinitely; a failed discovery backs off
+// for 10 minutes so the daemon/Electron main thread does not re-scan every poll.
 let cachedClient: GoogleOAuthClient | undefined
+let discoveryFailedUntil = 0
+const DISCOVERY_FAILURE_BACKOFF_MS = 10 * 60_000
 
 export interface CloudCodeToken {
   accessToken: string | null
@@ -42,7 +43,7 @@ export function parseGoogleOAuthClient(contents: string): GoogleOAuthClient | nu
   return ids.length === 1 && secrets.length === 1 ? { clientId: ids[0], clientSecret: secrets[0] } : null
 }
 
-function geminiPackageRoots(): string[] {
+async function geminiPackageRoots(): Promise<string[]> {
   const roots: string[] = []
   const addRoot = (nodeModulesRoot: string) => {
     if (nodeModulesRoot) roots.push(join(nodeModulesRoot, '@google', 'gemini-cli'))
@@ -60,31 +61,26 @@ function geminiPackageRoots(): string[] {
     addRoot(join(home, '.bun', 'install', 'global', 'node_modules'))
   }
 
-  try {
-    const prefix = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['config', 'get', 'prefix'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      shell: process.platform === 'win32',
-    })
-    const root = typeof prefix.stdout === 'string' ? prefix.stdout.trim() : ''
-    if (root && root !== 'undefined') {
-      addRoot(process.platform === 'win32' ? join(root, 'node_modules') : join(root, 'lib', 'node_modules'))
+  const npmBin = resolveBinary({ names: ['npm'] })
+  if (npmBin) {
+    try {
+      const res = await runBounded(npmBin, ['config', 'get', 'prefix'], {
+        env: process.env,
+        cwd: home,
+        timeoutMs: 5000,
+      })
+      const root = res.code === 0 ? res.stdout.trim() : ''
+      if (root && root !== 'undefined') {
+        addRoot(process.platform === 'win32' ? join(root, 'node_modules') : join(root, 'lib', 'node_modules'))
+      }
+    } catch {
     }
-  } catch {
   }
   return roots
 }
 
 function resolvedGeminiBinary(): string | null {
-  try {
-    const which = process.platform === 'win32'
-      ? spawnSync('where', ['gemini'], { encoding: 'utf8', timeout: 5000 })
-      : spawnSync('sh', ['-lc', 'command -v gemini'], { encoding: 'utf8', timeout: 5000 })
-    const resolved = typeof which.stdout === 'string' ? which.stdout.trim().split('\n')[0]?.trim() : ''
-    return resolved || null
-  } catch {
-    return null
-  }
+  return resolveBinary({ names: ['gemini'] })
 }
 
 // Walks up from the real `gemini` binary to the @google/gemini-cli package root.
@@ -157,7 +153,7 @@ async function discoverGoogleOAuthClient(): Promise<GoogleOAuthClient | null> {
         if (fromBundle) return fromBundle
       } catch {}
     }
-    for (const root of [...new Set(geminiPackageRoots())]) {
+    for (const root of [...new Set(await geminiPackageRoots())]) {
       const found = await scanPackageRoot(root)
       if (found) return found
     }
@@ -185,18 +181,22 @@ function envClient(): GoogleOAuthClient | null {
 export async function resolveGoogleClient(): Promise<GoogleOAuthClient | null> {
   const fromEnv = envClient()
   if (fromEnv) return fromEnv
-  if (cachedClient == null) {
-    const client = await discoverClient()
-    if (client) cachedClient = client
-    return client
+  if (cachedClient != null) return cachedClient
+  if (Date.now() < discoveryFailedUntil) return null
+  const client = await discoverClient()
+  if (client) {
+    cachedClient = client
+  } else {
+    discoveryFailedUntil = Date.now() + DISCOVERY_FAILURE_BACKOFF_MS
   }
-  return cachedClient
+  return client
 }
 
 /** Test-only: override discovery and clear the memoized client. */
 export function __setDiscoverClientForTest(fn: (() => Promise<GoogleOAuthClient | null>) | null): void {
   discoverClient = fn ?? discoverGoogleOAuthClient
   cachedClient = undefined
+  discoveryFailedUntil = 0
   refreshedTokens.clear()
 }
 

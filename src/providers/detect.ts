@@ -1,51 +1,16 @@
-import { accessSync, constants, existsSync } from 'node:fs'
-import { join, delimiter, isAbsolute } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join, isAbsolute } from 'node:path'
 import { homedir } from 'node:os'
+import { isExecutableFile, resolveBinary } from './_shared/binary'
+import { t3CodeAntigravityProfileRoots } from './antigravity/paths'
 import type { ProviderId } from './types'
 
-function searchDirs(): string[] {
-  const home = homedir()
-  const fromEnv = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  const extra = process.platform === 'win32'
-    ? [
-        process.env.APPDATA && join(process.env.APPDATA, 'npm'),
-        process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'pnpm'),
-        join(home, 'scoop', 'shims'),
-      ]
-    : [
-        '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/opt/local/bin',
-        join(home, '.local', 'bin'), join(home, 'bin'),
-        join(home, '.npm-global', 'bin'), join(home, '.bun', 'bin'),
-        join(home, '.local', 'share', 'pnpm'),
-      ]
-  return [...new Set([...fromEnv, ...extra.filter((d): d is string => !!d)])]
-}
-
-function isExec(p: string): boolean {
-  try {
-    accessSync(p, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function onPath(names: string[]): boolean {
-  const exts = process.platform === 'win32'
-    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').map(e => e.toLowerCase()).concat('')
-    : ['']
-  for (const dir of searchDirs()) {
-    for (const n of names) {
-      for (const e of exts) {
-        if (isExec(join(dir, n + e))) return true
-      }
-    }
-  }
-  return false
+  return resolveBinary({ names }) !== null
 }
 
 function anyExists(paths: (string | undefined)[]): boolean {
-  return paths.some(p => !!p && isExec(p))
+  return paths.some(p => !!p && (isExecutableFile(p) || existsSync(p)))
 }
 
 export function installSignals(id: ProviderId): boolean {
@@ -59,16 +24,15 @@ export function installSignals(id: ProviderId): boolean {
         '/Applications/Claude.app', join(home, 'Applications', 'Claude.app'),
         lad && join(lad, 'Programs', 'claude', 'Claude.exe'),
       ])
-    case 'codex': {
-      const bin = process.env.CODEX_BIN
-      if (bin && isAbsolute(bin) && isExec(bin)) return true
-      return onPath(['codex']) || anyExists([
+    case 'codex':
+      return resolveBinary({ names: ['codex'], envOverride: 'CODEX_BIN' }) !== null || anyExists([
         lad && join(lad, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
         lad && join(lad, 'Programs', 'OpenAI', 'Codex', 'codex.exe'),
         lad && join(lad, 'Programs', 'codex', 'codex.exe'),
         pf && join(pf, 'OpenAI', 'Codex', 'bin', 'codex.exe'),
-      ]) || existsSync(join(home, '.codex', 'sessions')) || existsSync(join(home, '.codex', 'auth.json'))
-    }
+        join(home, '.codex', 'sessions'),
+        join(home, '.codex', 'auth.json'),
+      ])
     case 'cursor':
       return onPath(['cursor', 'cursor-agent']) || anyExists([
         '/Applications/Cursor.app', join(home, 'Applications', 'Cursor.app'),
@@ -98,22 +62,29 @@ export function installSignals(id: ProviderId): boolean {
       ].some(p => !!p && existsSync(p))
     }
     case 'antigravity':
-      return onPath(['agy', 'antigravity']) || anyExists([
+      return resolveBinary({ names: ['agy', 'antigravity'], envOverride: 'ANTIGRAVITY_CLI_PATH' }) !== null || anyExists([
         '/Applications/Antigravity.app', join(home, 'Applications', 'Antigravity.app'),
         lad && join(lad, 'Programs', 'Antigravity', 'Antigravity.exe'),
         join(home, '.local', 'bin', 'agy'),
         lad && join(lad, 'agy', 'bin', 'agy.exe'),
         join(home, '.gemini', 'antigravity-cli'),
+        join(home, '.gemini', 'antigravity-acp'),
+        ...t3CodeAntigravityProfileRoots(),
       ])
     case 'gemini':
       return onPath(['gemini'])
     case 'grok':
-      return onPath(['grok']) || anyExists([
-        join(home, '.grok', 'bin', 'grok'),
-        join(home, '.grok', 'bin', 'grok.exe'),
-      ]) || existsSync(join(home, '.grok', 'auth.json'))
-        || existsSync(join(home, '.grok', 'sessions'))
-        || existsSync(join(home, '.grok', 'logs', 'unified.jsonl'))
+      return resolveBinary({ names: ['grok'], envOverride: 'GROK_BIN', wellKnownDirs: [join(home, '.grok', 'bin')] }) !== null || anyExists([
+        join(home, '.grok', 'auth.json'),
+        join(home, '.grok', 'sessions'),
+        join(home, '.grok', 'logs', 'unified.jsonl'),
+      ])
+    case 'kimi':
+      return onPath(['kimi', 'kimi-code']) || !!process.env.KIMI_CODE_API_KEY?.trim() || anyExists([
+        join(home, '.kimi-code', 'credentials', 'kimi-code.json'),
+        join(home, '.kimi-code', 'sessions'),
+        join(home, '.kimi', 'sessions'),
+      ])
     default:
       return false
   }

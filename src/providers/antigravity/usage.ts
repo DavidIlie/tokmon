@@ -1,7 +1,15 @@
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import type { DashboardData, TableData } from '../../types'
-import { runSqlite, type SqliteResult, type SqliteStatus } from '../cursor/sqlite'
+import { computeTokenCost } from '../../pricing/types'
+import {
+  hasNativeSqlite,
+  runSqlite,
+  runSqliteSnapshot,
+  type SqliteQueryFn,
+  type SqliteResult,
+  type SqliteStatus,
+} from '../_shared/sqlite'
 import { collectSessionFiles, dashboardSince, loadCachedEntries, summarize, tableSince, tabulate, type Entry } from '../usage-core'
 import { antigravityConversationDirs } from './paths'
 import { antigravityRate, antigravityRateModel } from './pricing'
@@ -9,10 +17,10 @@ import { bytesAt, nested, numberAt, readFields, textAt, timestampMs, type Fields
 
 /**
  * Local token history from Antigravity conversation stores: one SQLite `.db`
- * per conversation (agy CLI, IDE, and their backups) whose `gen_metadata` and
- * `steps` rows carry protobuf usage blobs.
+ * per conversation (agy CLI, IDE, T3-managed ACP profiles, and their backups)
+ * whose `gen_metadata` and `steps` rows carry protobuf usage blobs.
  *
- * Schema knowledge, model-id table and merge rules are ported from
+ * Schema knowledge, model-id table and union-find merge rules are ported from
  * pingdotgg/t3code apps/server/src/provider/Drivers/antigravityUsageReader.ts (MIT).
  */
 
@@ -95,6 +103,7 @@ export function decodeMetadata(bytes: Uint8Array, step: boolean): Metadata | nul
 
 interface Candidate {
   ts: number
+  explicitTs: boolean
   model: string
   modelId: number
   concrete: boolean
@@ -114,7 +123,7 @@ export interface ConversationRows {
 
 const KEY_ORDER = [11, 12, 7] as const
 
-/** Turns decoded rows into Entries: one per distinct model call, merged across step/generation copies. */
+/** Turns decoded rows into Entries: one per distinct model call, merged via union-find across step/generation copies. */
 export function conversationEntries(rows: ConversationRows, sessionId: string, fallbackTs: number): Entry[] {
   const decode = (list: { idx: number; data: Uint8Array }[], step: boolean) => list.flatMap(({ idx, data }) => {
     try {
@@ -163,6 +172,7 @@ export function conversationEntries(rows: ConversationRows, sessionId: string, f
           || (modelId > 0 ? `antigravity-model-${modelId}` : 'antigravity-unknown')
         candidates.push({
           ts: entry.timestampMs ?? trajectoryTs ?? fallbackTs,
+          explicitTs: entry.timestampMs !== null,
           model,
           modelId,
           concrete: isConcreteModel(model),
@@ -174,14 +184,37 @@ export function conversationEntries(rows: ConversationRows, sessionId: string, f
     }
   }
 
-  // Union candidates that share any usage id; each group keeps the max of every counter.
-  const merged: Candidate[] = []
-  const byKey = new Map<string, Candidate>()
-  for (const candidate of candidates) {
-    const target = candidate.keys.map(key => byKey.get(key)).find(Boolean)
+  // Union-find across all shared keys (fields 11, 12, 7) so a row that bridges
+  // two previously distinct keys collapses both groups cleanly into one call.
+  const parent = candidates.map((_, i) => i)
+  const find = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]]
+      i = parent[i]
+    }
+    return i
+  }
+  const union = (a: number, b: number) => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) parent[rb] = ra
+  }
+  const ownerByKey = new Map<string, number>()
+  for (let i = 0; i < candidates.length; i++) {
+    for (const key of candidates[i].keys) {
+      const prev = ownerByKey.get(key)
+      if (prev === undefined) ownerByKey.set(key, i)
+      else union(prev, i)
+    }
+  }
+
+  const groups = new Map<number, Candidate>()
+  for (let i = 0; i < candidates.length; i++) {
+    const root = find(i)
+    const candidate = candidates[i]
+    const target = groups.get(root)
     if (!target) {
-      merged.push(candidate)
-      for (const key of candidate.keys) byKey.set(key, candidate)
+      groups.set(root, { ...candidate, keys: [...candidate.keys] })
       continue
     }
     target.uncached = Math.max(target.uncached, candidate.uncached)
@@ -189,16 +222,24 @@ export function conversationEntries(rows: ConversationRows, sessionId: string, f
     target.cacheCreation = Math.max(target.cacheCreation, candidate.cacheCreation)
     target.output = Math.max(target.output, candidate.output)
     if (!target.concrete && candidate.concrete) { target.model = candidate.model; target.concrete = true }
-    target.ts = Math.min(target.ts, candidate.ts)
+    if (candidate.explicitTs && (!target.explicitTs || candidate.ts < target.ts)) {
+      target.ts = candidate.ts
+      target.explicitTs = true
+    } else if (!target.explicitTs && !candidate.explicitTs) {
+      target.ts = Math.min(target.ts, candidate.ts)
+    }
     for (const key of candidate.keys) {
       if (!target.keys.includes(key)) target.keys.push(key)
-      byKey.set(key, target)
     }
   }
 
-  return merged.map(c => {
+  return [...groups.values()].map(c => {
     const key = KEY_ORDER.map(order => c.keys.find(k => k.startsWith(`${order}:`))).find(Boolean)
     const rate = antigravityRate(c.model, c.uncached + c.cached + c.cacheCreation, c.ts)
+    const { cost, cacheSavings } = computeTokenCost(
+      { input: c.uncached, output: c.output, cacheRead: c.cached, cacheCreate: c.cacheCreation },
+      rate,
+    )
     return {
       id: `antigravity:${key ?? c.fallbackId}`,
       ts: c.ts,
@@ -207,30 +248,24 @@ export function conversationEntries(rows: ConversationRows, sessionId: string, f
       output: c.output,
       cacheCreate: c.cacheCreation,
       cacheRead: c.cached,
-      cost: c.uncached * rate.in + c.cached * rate.cr + c.cacheCreation * (rate.cw ?? rate.in) + c.output * rate.out,
-      cacheSavings: c.cached * Math.max(0, rate.in - rate.cr),
+      cost,
+      cacheSavings,
     }
   })
 }
 
 type SqliteRunner = (db: string, sql: string, params?: (string | number)[]) => Promise<SqliteResult>
-let sqlite: SqliteRunner = runSqlite
-let rawBlobsProbe: Promise<boolean> | null = null
+let customSqlite: SqliteRunner | null = null
+let rawBlobsOverride: Promise<boolean> | null = null
 
-/**
- * runSqlite reads through node:sqlite whenever it loads, and only then can a
- * BLOB come back as bytes. The sqlite3 CLI fallback (Node 20) prints JSON
- * text, so blobs go through hex() there and its output is size-capped.
- */
 function rawBlobs(): Promise<boolean> {
-  rawBlobsProbe ??= import('node:sqlite').then(m => typeof m.DatabaseSync === 'function', () => false)
-  return rawBlobsProbe
+  return rawBlobsOverride ?? hasNativeSqlite()
 }
 
 /** Test hook: swap the SQLite runner (and whether it returns raw blobs); clears failure memory. */
 export function __setSqliteForTest(runner: SqliteRunner | null, raw?: boolean): void {
-  sqlite = runner ?? runSqlite
-  rawBlobsProbe = runner && raw !== undefined ? Promise.resolve(raw) : null
+  customSqlite = runner
+  rawBlobsOverride = runner && raw !== undefined ? Promise.resolve(raw) : null
   failures.clear()
 }
 
@@ -255,20 +290,20 @@ function blobBytes(value: unknown, raw: boolean): Uint8Array | null {
   return value.length % 2 === 0 ? Buffer.from(value, 'hex') : null
 }
 
-async function query(db: string, sql: string, params: (string | number)[] = []): Promise<Record<string, unknown>[]> {
-  const result = await sqlite(db, sql, params)
+async function queryRows(run: SqliteQueryFn, sql: string, params: (string | number)[] = []): Promise<Record<string, unknown>[]> {
+  const result = await run(sql, params)
   // Throwing keeps an unreadable store out of the shard cache.
   if (result.status !== 'ok') throw new StoreUnreadable(result.status)
   return result.rows
 }
 
-async function pagedBlobs(db: string, table: string, column: string, pageRows: number, raw: boolean): Promise<{ idx: number; data: Uint8Array }[]> {
+async function pagedBlobs(run: SqliteQueryFn, table: string, column: string, pageRows: number, raw: boolean): Promise<{ idx: number; data: Uint8Array }[]> {
   const out: { idx: number; data: Uint8Array }[] = []
   const value = raw ? column : `hex(${column})`
   let after = -1
   let limit = pageRows
   for (;;) {
-    const result = await sqlite(db, `SELECT rowid AS row_id, idx, ${value} AS data FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`, [after, limit])
+    const result = await run(`SELECT rowid AS row_id, idx, ${value} AS data FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`, [after, limit])
     // An oversized page (CLI output cap) is retried smaller before giving up.
     if (result.status === 'error' && limit > 1) { limit = Math.max(1, Math.floor(limit / 2)); continue }
     if (result.status !== 'ok') throw new StoreUnreadable(result.status)
@@ -282,11 +317,11 @@ async function pagedBlobs(db: string, table: string, column: string, pageRows: n
 }
 
 /** Only a fallback timestamp, so a read failure other than a lock is not fatal. */
-async function trajectoryBlobs(db: string, raw: boolean): Promise<Uint8Array[]> {
+async function trajectoryBlobs(run: SqliteQueryFn, raw: boolean): Promise<Uint8Array[]> {
   const out: Uint8Array[] = []
   const value = raw ? 'data' : 'hex(data)'
   for (let offset = 0; offset < MAX_TRAJECTORY_ROWS; offset++) {
-    const result = await sqlite(db, `SELECT ${value} AS data FROM trajectory_metadata_blob LIMIT 1 OFFSET ?`, [offset])
+    const result = await run(`SELECT ${value} AS data FROM trajectory_metadata_blob LIMIT 1 OFFSET ?`, [offset])
     if (result.status === 'locked') throw new StoreUnreadable(result.status)
     if (result.status !== 'ok' || result.rows.length === 0) break
     const data = blobBytes(result.rows[0].data, raw)
@@ -305,6 +340,8 @@ const MAX_FAILURES = 1024
 const failures = new Map<string, { revision: string; at: number }>()
 
 async function storeRevision(db: string): Promise<string> {
+  // Never include `-shm` here: SQLite updates `-shm` mtime on read-only opens,
+  // which would make every WAL read look like a concurrent write.
   const parts = await Promise.all([db, `${db}-wal`].map(path =>
     stat(path).then(info => `${info.mtimeMs}:${info.size}`, () => '-')))
   return parts.join('|')
@@ -319,6 +356,9 @@ export async function readConversationDb(db: string): Promise<Entry[]> {
   }
   try {
     const entries = await readConversationRows(db)
+    // If the DB/WAL/SHM advanced while reading, treat as mid-write so the shard
+    // cache never persists a pre-commit snapshot under the post-commit revision.
+    if ((await storeRevision(db)) !== revision) throw new StoreUnreadable('locked')
     failures.delete(db)
     return entries
   } catch (error) {
@@ -332,19 +372,29 @@ export async function readConversationDb(db: string): Promise<Entry[]> {
 }
 
 async function readConversationRows(db: string): Promise<Entry[]> {
-  const tables = new Set((await query(db, "SELECT name FROM sqlite_master WHERE type='table'")).map(row => row.name))
-  // Not a conversation store (e.g. agy's conversation_summaries.db index).
-  if (!tables.has('gen_metadata') && !tables.has('steps')) return []
   const raw = await rawBlobs()
   const pages = raw ? PAGE_ROWS.raw : PAGE_ROWS.hex
-  const rows: ConversationRows = {
-    generations: tables.has('gen_metadata') ? await pagedBlobs(db, 'gen_metadata', 'data', pages.generations, raw) : [],
-    steps: tables.has('steps') ? await pagedBlobs(db, 'steps', 'metadata', pages.steps, raw) : [],
-    trajectories: tables.has('trajectory_metadata_blob') ? await trajectoryBlobs(db, raw) : [],
-  }
-  let fallbackTs = Date.now()
-  try { fallbackTs = (await stat(db)).mtimeMs } catch {}
-  return conversationEntries(rows, basename(db, '.db'), fallbackTs)
+  const snap = await runSqliteSnapshot(db, async run => {
+    const tables = new Set((await queryRows(run, "SELECT name FROM sqlite_master WHERE type='table'")).map(row => row.name))
+    // Not a conversation store (e.g. agy's conversation_summaries.db index).
+    if (!tables.has('gen_metadata') && !tables.has('steps')) return null
+    const rows: ConversationRows = {
+      generations: tables.has('gen_metadata') ? await pagedBlobs(run, 'gen_metadata', 'data', pages.generations, raw) : [],
+      steps: tables.has('steps') ? await pagedBlobs(run, 'steps', 'metadata', pages.steps, raw) : [],
+      trajectories: tables.has('trajectory_metadata_blob') ? await trajectoryBlobs(run, raw) : [],
+    }
+    return rows
+  }, customSqlite ?? undefined)
+
+  if (!snap.ok) throw new StoreUnreadable(snap.status)
+  if (snap.value === null) return []
+
+  const [dbStat, walStat] = await Promise.all([
+    stat(db).catch(() => null),
+    stat(`${db}-wal`).catch(() => null),
+  ])
+  const fallbackTs = Math.max(dbStat?.mtimeMs ?? 0, walStat?.mtimeMs ?? 0) || Date.now()
+  return conversationEntries(snap.value, basename(db, '.db'), fallbackTs)
 }
 
 const isConversationDb = (path: string) => path.endsWith('.db')
@@ -353,11 +403,12 @@ async function loadEntries(since: number, homeDir?: string): Promise<Entry[]> {
   const dirs = await antigravityConversationDirs(homeDir)
   if (dirs.length === 0) return []
   const files = await collectSessionFiles(dirs, isConversationDb, 0)
-  // New rows land in the -wal file first, so it is part of each store's revision.
+  // New rows land in -wal first, so its presence, mtime, and size are folded
+  // into each store's revision (excluding -shm, which read-only opens touch).
   const revisions = await Promise.all(files.map(async file => {
     try {
       const wal = await stat(`${file.path}-wal`)
-      return { path: file.path, mtimeMs: Math.max(file.mtimeMs, wal.mtimeMs), size: file.size + wal.size }
+      return { path: file.path, mtimeMs: Math.max(file.mtimeMs, wal.mtimeMs), size: file.size + wal.size + 1 }
     } catch {
       return file
     }
@@ -372,3 +423,6 @@ export async function antigravityDashboard(tz: string, homeDir?: string): Promis
 export async function antigravityTable(tz: string, homeDir?: string): Promise<TableData> {
   return tabulate(await loadEntries(tableSince(tz), homeDir), tz)
 }
+
+// Keep runSqlite referenced so tree-shakers/tests retain _shared/sqlite.
+export { runSqlite as __antigravityDefaultSqlite }

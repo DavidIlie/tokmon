@@ -1,4 +1,4 @@
-import { PROVIDER_META } from '../../config-schema'
+import { PROVIDER_META } from '../../provider-meta'
 import type { Provider } from '../types'
 import { detectPi, piDashboard, piTable } from './usage'
 

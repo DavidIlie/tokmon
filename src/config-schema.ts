@@ -4,7 +4,8 @@ import { PROVIDER_IDS, type ProviderId } from './providers/types'
 import { DEFAULT_APPEARANCE, repairAppearance, type AppearanceConfig } from './theme'
 
 export { PROVIDER_IDS } from './providers/types'
-export { PROVIDER_META, PROVIDER_ORDER } from './provider-meta'
+import { PROVIDER_META } from './provider-meta'
+export { PROVIDER_META, PROVIDER_ORDER, providerSupportsQuotaSources } from './provider-meta'
 export {
   getTrackedAccountRows,
   removedRowCopy,
@@ -549,8 +550,10 @@ function loopbackHostname(hostname: string): boolean {
 }
 
 export function normalizeQuotaSource(value: unknown, providerId: ProviderId): QuotaSourceConfig | null {
-  if ((providerId !== 'claude' && providerId !== 'codex') || !isRecord(value)) return null
+  const meta = PROVIDER_META[providerId].quotaSources
+  if (!meta || !isRecord(value)) return null
   if (value.kind === 'cliproxy') {
+    if (!meta.cliproxy) return null
     if (typeof value.url !== 'string' || typeof value.credentialId !== 'string' || typeof value.keyFile !== 'string') return null
     try {
       const url = new URL(value.url.trim())
@@ -560,13 +563,12 @@ export function normalizeQuotaSource(value: unknown, providerId: ProviderId): Qu
       return { kind: 'cliproxy', url: url.href.replace(/\/$/, ''), apiKeyEnv: '', credentialId: value.credentialId.trim(), keyFile: value.keyFile.trim() }
     } catch { return null }
   }
-  if (typeof value.url !== 'string' || typeof value.apiKeyEnv !== 'string') return null
+  if (!meta.customPath || typeof value.url !== 'string' || typeof value.apiKeyEnv !== 'string') return null
   const apiKeyEnv = value.apiKeyEnv.trim()
   if (!API_KEY_ENV_RE.test(apiKeyEnv)) return null
   try {
     const url = new URL(value.url.trim())
-    const expectedPath = providerId === 'claude' ? '/api/oauth/usage' : '/backend-api/wham/usage'
-    if (url.pathname !== expectedPath || url.username || url.password || url.search || url.hash) return null
+    if (url.pathname !== meta.customPath || url.username || url.password || url.search || url.hash) return null
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopbackHostname(url.hostname))) return null
     return { url: url.toString(), apiKeyEnv }
   } catch {

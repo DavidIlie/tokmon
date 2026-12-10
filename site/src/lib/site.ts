@@ -42,6 +42,7 @@ const PROVIDER_GIVES: Record<ProviderId, string> = {
   antigravity: 'Plan and quota for Gemini and Claude model pools',
   gemini: 'Plan and live model quota',
   grok: 'History plus SuperGrok and credit usage when signed in',
+  kimi: 'History plus 5-hour, weekly, and monthly quota',
 }
 
 // Ordered to match the provider mark set first, monogram fallbacks last.
@@ -55,6 +56,7 @@ const SITE_PROVIDER_IDS = [
   'grok',
   'pi',
   'gemini',
+  'kimi',
 ] as const satisfies readonly ProviderId[]
 
 export const PROVIDERS: ProviderRow[] = SITE_PROVIDER_IDS.map(id => ({

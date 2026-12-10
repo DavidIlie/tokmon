@@ -1,4 +1,5 @@
-import { PROVIDER_IDS, type Provider, type ProviderId } from './types'
+import { type Provider, type ProviderId } from './types'
+import { PROVIDER_ORDER } from '../provider-meta'
 import { claudeProvider } from './claude'
 import { codexProvider } from './codex'
 import { cursorProvider } from './cursor'
@@ -8,11 +9,12 @@ import { copilotProvider } from './copilot'
 import { antigravityProvider } from './antigravity'
 import { geminiProvider } from './gemini'
 import { grokProvider } from './grok'
+import { kimiProvider } from './kimi'
 import { installSignals } from './detect'
 
 export * from './types'
-
-export const PROVIDER_ORDER: ProviderId[] = [...PROVIDER_IDS]
+export { PROVIDER_ORDER } from '../provider-meta'
+export { accountCapabilities, type AccountBillingMode, type AccountCapabilities } from './capabilities'
 
 export const PROVIDERS: Record<ProviderId, Provider> = {
   claude: claudeProvider,
@@ -24,6 +26,7 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
   antigravity: antigravityProvider,
   gemini: geminiProvider,
   grok: grokProvider,
+  kimi: kimiProvider,
 }
 
 async function detectWhere(predicate: (id: ProviderId) => Promise<boolean>): Promise<ProviderId[]> {

@@ -14,53 +14,18 @@ import {
   tableSince,
 } from '../usage-core'
 import { readJsonLines } from '../_shared/jsonl'
-import { modelKeyMatches } from '../_shared/metric'
-import { makePriceResolver } from '../_shared/pricing'
+import { grokPriceFor, grokPricingModel } from '../../pricing/xai'
 import { grokHomes } from './identity'
 
-type Price = { in: number; cr: number; out: number }
-// Checked 2026-12-08: https://docs.grok.com/developers/models (formerly docs.x.ai) lists
-// grok-4.7/4.6/4.5/4.3/4.20 and their "≥ 200k prompt tokens" rates. Grok 4.7 Fast is only
-// served inside Grok Build and Cursor; its $4/$1/$12 rate is from the Grok 4.7 launch notes.
-const PRICING: Record<string, Price & { long?: Price }> = {
-  'grok-4.7-fast': { in: 4e-6, cr: 1e-6, out: 12e-6 },
-  'grok-4.7': { in: 2e-6, cr: 0.5e-6, out: 6e-6, long: { in: 4e-6, cr: 1e-6, out: 12e-6 } },
-  'grok-4.6': { in: 2e-6, cr: 0.5e-6, out: 6e-6, long: { in: 4e-6, cr: 1e-6, out: 12e-6 } },
-  'grok-build-latest': { in: 2e-6, cr: 0.3e-6, out: 6e-6, long: { in: 4e-6, cr: 0.6e-6, out: 12e-6 } },
-  'grok-4.5': { in: 2e-6, cr: 0.3e-6, out: 6e-6, long: { in: 4e-6, cr: 0.6e-6, out: 12e-6 } },
-  // No current primary-source listing for this historical alias; retain its rate.
-  'grok-composer-2.5-fast': { in: 2e-6, cr: 0.5e-6, out: 6e-6 },
-  'grok-4.3': { in: 1.25e-6, cr: 0.2e-6, out: 2.5e-6, long: { in: 2.5e-6, cr: 0.4e-6, out: 5e-6 } },
-  'grok-4.20': { in: 1.25e-6, cr: 0.2e-6, out: 2.5e-6, long: { in: 2.5e-6, cr: 0.4e-6, out: 5e-6 } },
-  // Retired 2026-11-19; kept so older history still prices at its listed rate.
-  'grok-build-0.1': { in: 1e-6, cr: 0.2e-6, out: 2e-6, long: { in: 2e-6, cr: 0.4e-6, out: 4e-6 } },
-  'grok-code-fast-1': { in: 1e-6, cr: 0.2e-6, out: 2e-6, long: { in: 2e-6, cr: 0.4e-6, out: 4e-6 } },
-  'grok-code-fast': { in: 1e-6, cr: 0.2e-6, out: 2e-6, long: { in: 2e-6, cr: 0.4e-6, out: 4e-6 } },
-  // Preserve the unlisted bare alias without inferring a long-context rate.
-  'grok-build': { in: 1e-6, cr: 0.2e-6, out: 2e-6 },
-}
-const FALLBACK_PRICE = PRICING['grok-4.5']
-const resolvePrice = makePriceResolver(PRICING, { fallback: FALLBACK_PRICE, matches: modelKeyMatches })
-/** xAI bills every token of a request at the long rate once its prompt reaches 200k. */
-const LONG_CONTEXT_TOKENS = 200_000
+export { grokPricingModel }
+
 /** Grok bills in ticks of 1e-10 USD (`costUsdTicks`). */
 export const GROK_TICKS_PER_USD = 1e10
 const MAX_SESSION_GROUPS = 128
 const MAX_SESSIONS_PER_GROUP = 512
 const MAX_MODEL_FINGERPRINT_ENTRIES = MAX_SESSION_GROUPS * MAX_SESSIONS_PER_GROUP * 2
 
-/** Grok Build serves models under SKU names (`grok-4.6-build`, `grok-4.7-build-fast`). */
-export function grokPricingModel(model: string): string {
-  const m = model.trim().toLowerCase().replace(/^(?:xai|x-ai)\//, '')
-  if (m.endsWith('-build-fast')) return `${m.slice(0, -'-build-fast'.length)}-fast`
-  if (m.endsWith('-build') && m !== 'grok-build') return m.slice(0, -'-build'.length)
-  return m
-}
-
-function priceFor(model: string, promptTokensPerRequest: number): Price {
-  const price = resolvePrice(grokPricingModel(model))
-  return promptTokensPerRequest >= LONG_CONTEXT_TOKENS && price.long ? price.long : price
-}
+const priceFor = grokPriceFor
 
 export async function detectGrok(homeDir?: string): Promise<boolean> {
   for (const home of grokHomes(homeDir)) {

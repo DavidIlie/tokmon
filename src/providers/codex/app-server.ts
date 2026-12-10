@@ -1,7 +1,7 @@
-import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
+import { resolveBinary, windowsCmdInvocation } from '../_shared/binary'
+import { openStdioJsonRpc } from '../_shared/stdio-jsonrpc'
 
 // The official Codex CLI answers `account/rateLimits/read` over its app-server
 // JSON-RPC protocol (newline-delimited JSON on stdio) with the same snapshot
@@ -10,6 +10,8 @@ import { delimiter, join } from 'node:path'
 // its own lock, and honours the user's config (chatgpt_base_url, keyring
 // credential storage, workspace routing). t3code and CodexBar read limits the
 // same way.
+
+export { windowsCmdInvocation }
 
 const INITIALIZE_TIMEOUT_MS = 8_000
 const REQUEST_TIMEOUT_MS = 8_000
@@ -25,31 +27,18 @@ export type CodexAppServerResult =
   | { ok: true; rateLimits: Record<string, unknown>; account: Record<string, unknown> | null }
   | { ok: false; reason: 'missing' | 'unauthenticated' | 'failed'; message: string; code?: number }
 
-function isExecutable(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false
-    if (process.platform !== 'win32') accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** Finds `codex` on PATH, then the installers' well-known locations. No shell is spawned to look. */
+/** Finds `codex` via `CODEX_BIN`, PATH, then well-known install directories. No shell is spawned. */
 export function resolveCodexBinary(env: NodeJS.ProcessEnv = process.env, home = homedir()): string | null {
-  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex']
-  const dirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)
-  // GUI launches (the desktop app) often start with a minimal PATH.
-  const wellKnown = process.platform === 'win32'
-    ? [join(home, 'AppData', 'Roaming', 'npm'), join(home, '.local', 'bin')]
-    : [join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', join(home, '.npm-global', 'bin'), join(home, '.bun', 'bin')]
-  for (const dir of [...dirs, ...wellKnown]) {
-    for (const name of names) {
-      const candidate = join(dir, name)
-      if (isExecutable(candidate)) return candidate
-    }
-  }
-  return null
+  return resolveBinary({
+    names: ['codex'],
+    envOverride: 'CODEX_BIN',
+    wellKnownDirs: process.platform === 'win32'
+      ? [join(home, 'AppData', 'Roaming', 'npm'), join(home, '.local', 'bin')]
+      : [join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', join(home, '.npm-global', 'bin'), join(home, '.bun', 'bin')],
+    windowsExts: ['.exe', '.cmd'],
+    env,
+    home,
+  })
 }
 
 let missingUntil = 0
@@ -76,16 +65,13 @@ export const CODEX_APP_SERVER_ARGS = [
   'app-server',
 ]
 
-/**
- * `cmd.exe` invocation for a `.cmd`/`.bat` shim (the npm install on Windows).
- * `/s /c "<line>"` strips exactly the outer quotes and runs the rest verbatim,
- * so a binary under `C:\Users\Jane Doe\` stays one token. Quotes cannot be
- * escaped inside a cmd line, so a path containing one is refused.
- */
-export function windowsCmdInvocation(binary: string, args: string[], comSpec = process.env.ComSpec || 'cmd.exe'): { command: string; args: string[] } | null {
-  if ([binary, ...args].some(part => part.includes('"'))) return null
-  const quote = (part: string) => /[\s&|<>^()%!,;=]/.test(part) || part === '' ? `"${part}"` : part
-  return { command: comSpec, args: ['/d', '/s', '/c', `"${[binary, ...args].map(quote).join(' ')}"`] }
+function objectResult(value: unknown): Record<string, any> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null
+}
+
+function isUnauthenticatedError(message: string, code: number | undefined): boolean {
+  if (code === undefined) return false
+  return /\b(?:unauthenticated|unauthorized|not\s+(?:signed|logged)\s+in|auth(?:entication)?\s+(?:required|failed|missing|expired)|login\s+required)\b/i.test(message)
 }
 
 /**
@@ -121,118 +107,67 @@ export async function readCodexAppServerRateLimits(options: {
   if (recentFailure && Date.now() < recentFailure.until) return { ok: false, reason: 'failed', message: recentFailure.message }
   const rememberFailure = (message: string) => { failedUntil.set(failureKey, { until: Date.now() + FAILED_RETRY_MS, message }) }
 
-  // The npm shim on Windows is a .cmd, which only cmd.exe can start.
-  let command = binary
-  let spawnArgs = args
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    const invocation = windowsCmdInvocation(binary, args)
-    if (!invocation) return { ok: false, reason: 'failed', message: 'Codex CLI path cannot be started safely' }
-    command = invocation.command
-    spawnArgs = invocation.args
-  }
-
-  let child: ReturnType<typeof spawn>
-  try {
-    child = spawn(command, spawnArgs, {
-      env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, windowsVerbatimArguments: command !== binary,
-    })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Codex CLI failed to start'
-    rememberFailure(message)
-    return { ok: false, reason: 'failed', message }
-  }
-
-  const waiting = new Map<number, (message: Record<string, unknown>) => void>()
-  let exited: string | null = null
   let initialized = false
   let finished = false
-  const failAll = (why: string) => {
-    // Failing to start, or quitting on its own before `initialize` answers (a
-    // CLI too old for app-server, a broken install), fails the same way next poll.
-    if (!initialized && !exited && !finished) rememberFailure(why)
-    exited = why
-    for (const resolve of waiting.values()) resolve({ error: { message: why } })
-    waiting.clear()
-  }
-  child.on('error', err => {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && options.binary === undefined) missingUntil = Date.now() + MISSING_RETRY_MS
-    failAll(err.message)
+  const opened = openStdioJsonRpc({
+    binary,
+    args,
+    env,
+    label: 'Codex CLI',
+    // Codex app-server speaks JSON-RPC without requiring the `"jsonrpc":"2.0"` field.
+    jsonrpc2: false,
+    maxLineBytes: MAX_LINE_BYTES,
+    deadline: options.deadline,
+    onMissing: () => {
+      if (options.binary === undefined) missingUntil = Date.now() + MISSING_RETRY_MS
+    },
+    onExit: (why) => {
+      if (!initialized && !finished) rememberFailure(why)
+    },
   })
-  child.on('exit', () => failAll('Codex CLI exited'))
-  child.stdin?.on('error', () => {})
-
-  let buffer = ''
-  child.stdout?.setEncoding('utf8')
-  child.stdout?.on('data', (chunk: string) => {
-    buffer += chunk
-    let newline: number
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (!line) continue
-      let message: any
-      try { message = JSON.parse(line) } catch { continue }
-      // Notifications and server-initiated requests carry a method; they are not answers.
-      if (typeof message?.method === 'string') continue
-      const id = typeof message?.id === 'number' ? message.id : Number(message?.id)
-      if (!Number.isFinite(id)) continue
-      const resolve = waiting.get(id)
-      if (resolve) { waiting.delete(id); resolve(message) }
-    }
-    if (buffer.length > MAX_LINE_BYTES) {
-      buffer = ''
-      failAll('Codex CLI response too large')
-      killTree(child)
-    }
-  })
-
-  let nextId = 1
-  const send = (payload: Record<string, unknown>) => {
-    try { child.stdin?.write(`${JSON.stringify(payload)}\n`) } catch {}
+  if (!opened.ok) {
+    rememberFailure(opened.message)
+    return { ok: false, reason: 'failed', message: opened.message }
   }
-  const request = (method: string, params: unknown, stepTimeoutMs: number) =>
-    new Promise<Record<string, unknown>>((resolve) => {
-      if (exited) { resolve({ error: { message: exited } }); return }
-      const timeoutMs = options.deadline === undefined ? stepTimeoutMs : Math.min(stepTimeoutMs, options.deadline - Date.now())
-      if (timeoutMs <= 0) { resolve({ error: { message: `Codex CLI ${method} timed out` } }); return }
-      const id = nextId++
-      const timer = setTimeout(() => {
-        waiting.delete(id)
-        resolve({ error: { message: `Codex CLI ${method} timed out` } })
-      }, timeoutMs)
-      waiting.set(id, (message) => { clearTimeout(timer); resolve(message) })
-      send({ id, method, params })
-    })
 
+  const rpc = opened.client
   let timedOut = false
   try {
-    const init = await request('initialize', {
+    const init = await rpc.request('initialize', {
       clientInfo: { name: 'tokmon', title: 'Tokmon', version: '1' },
       capabilities: { experimentalApi: true },
     }, options.initializeTimeoutMs ?? INITIALIZE_TIMEOUT_MS)
-    const initError = rpcError(init)
-    if (initError) {
-      timedOut = /timed out/.test(initError.message)
-      return { ok: false, reason: 'failed', ...initError }
+    if (!init.ok) {
+      timedOut = !!init.timedOut
+      return {
+        ok: false,
+        reason: 'failed',
+        message: init.error.message,
+        ...(init.error.code !== undefined ? { code: init.error.code } : {}),
+      }
     }
     initialized = true
-    send({ method: 'initialized' })
+    rpc.notify('initialized')
 
-    const accountReply = await request('account/read', {}, options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
-    const account = objectResult(accountReply)
+    const accountReply = await rpc.request('account/read', {}, options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
+    const account = accountReply.ok ? objectResult(accountReply.result) : null
     // API-key and signed-out installs have no ChatGPT allowance to read.
     if (account && !account.account && account.requiresOpenaiAuth === true) {
       return { ok: false, reason: 'unauthenticated', message: 'Codex is not signed in' }
     }
 
-    const reply = await request('account/rateLimits/read', null, options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
-    const error = rpcError(reply)
-    if (error) {
-      timedOut = /timed out/.test(error.message)
-      const unauthenticated = /auth/i.test(error.message) && error.code !== undefined
-      return { ok: false, reason: unauthenticated ? 'unauthenticated' : 'failed', ...error }
+    const reply = await rpc.request('account/rateLimits/read', null, options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
+    if (!reply.ok) {
+      timedOut = !!reply.timedOut
+      const unauthenticated = isUnauthenticatedError(reply.error.message, reply.error.code)
+      return {
+        ok: false,
+        reason: unauthenticated ? 'unauthenticated' : 'failed',
+        message: reply.error.message,
+        ...(reply.error.code !== undefined ? { code: reply.error.code } : {}),
+      }
     }
-    const rateLimits = objectResult(reply)
+    const rateLimits = objectResult(reply.result)
     if (!rateLimits) return { ok: false, reason: 'failed', message: 'Codex CLI returned no usage' }
     const accountInfo = account?.account
     return {
@@ -242,42 +177,6 @@ export async function readCodexAppServerRateLimits(options: {
     }
   } finally {
     finished = true
-    stop(child, timedOut ? 0 : options.exitGraceMs ?? EXIT_GRACE_MS)
+    rpc.close(timedOut ? 0 : options.exitGraceMs ?? EXIT_GRACE_MS, { terminate: 'after-grace' })
   }
-}
-
-function objectResult(message: Record<string, unknown>): Record<string, any> | null {
-  const result = message.result
-  return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, any> : null
-}
-
-function rpcError(message: Record<string, unknown>): { message: string; code?: number } | null {
-  const error = message.error as { message?: unknown; code?: unknown } | undefined
-  if (!error) return null
-  return {
-    message: typeof error.message === 'string' && error.message ? error.message.slice(0, 200) : 'Codex CLI request failed',
-    ...(typeof error.code === 'number' ? { code: error.code } : {}),
-  }
-}
-
-/**
- * On Windows the direct child may be the cmd.exe wrapping the npm shim; killing
- * it alone would leave codex running, so the whole tree goes.
- */
-function killTree(child: ReturnType<typeof spawn>): void {
-  if (process.platform === 'win32' && child.pid !== undefined) {
-    execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }, () => {})
-    return
-  }
-  child.kill()
-}
-
-function stop(child: ReturnType<typeof spawn>, graceMs: number): void {
-  try { child.stdin?.end() } catch {}
-  if (child.exitCode !== null || child.signalCode !== null) return
-  const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) killTree(child)
-  }, graceMs)
-  timer.unref?.()
-  child.once('exit', () => clearTimeout(timer))
 }

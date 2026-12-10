@@ -8,6 +8,7 @@ import type { UsageSummary, TableRow, ModelDetail, DashboardData, TableData } fr
 import { dayKey, monthKey, weekKey, startOfDay, startOfMonth, startOfWeek } from '../tz'
 import { cacheDir } from '../config'
 import { finitePositive, safeNum } from './_shared/metric'
+import { PRICING_FINGERPRINT } from '../pricing'
 import { UsageShardStore, type UsageCacheFingerprint, type UsageParseResult } from './storage/usage-shard-store'
 
 export { finitePositive, safeNum } from './_shared/metric'
@@ -111,7 +112,7 @@ function fingerprintFor<State>(parse: (path: string) => Promise<Entry[]>, option
   return {
     format: options?.fingerprint?.format ?? 'usage-shard-v2',
     parser: options?.fingerprint?.parser ?? `${sourceVersion}.${RUNNING_BUILD_FINGERPRINT}`,
-    pricing: options?.fingerprint?.pricing ?? RUNNING_BUILD_FINGERPRINT,
+    pricing: options?.fingerprint?.pricing ?? `${PRICING_FINGERPRINT}.${RUNNING_BUILD_FINGERPRINT}`,
   }
 }
 

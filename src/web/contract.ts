@@ -48,6 +48,7 @@ export {
   COLOR_PALETTE,
   PROVIDER_META,
   PROVIDER_ORDER,
+  providerSupportsQuotaSources,
   getTrackedAccountRows,
   removedRowCopy,
   providerDetectionEnabled,
