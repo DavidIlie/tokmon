@@ -1,4 +1,15 @@
-import { app, Menu, nativeTheme, powerMonitor, screen, shell, Tray, type MenuItemConstructorOptions } from 'electron'
+import {
+  app,
+  Menu,
+  nativeTheme,
+  powerMonitor,
+  screen,
+  shell,
+  Tray,
+  type MenuItemConstructorOptions,
+  type WebContents,
+  type WebFrameMain,
+} from 'electron'
 import updaterPackage from 'electron-updater'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -9,9 +20,11 @@ import { usageFromHeadroom } from '../../usage-semantics'
 import { formatCompactTokens } from '../../shared/format'
 import { createDaemonRpcClient, type DaemonRpcClient, type RpcConnState } from '../../client/daemon-rpc-client'
 import { createInProcessDaemonClient } from '../../client/in-process-daemon-client'
-import { RPC_MSGPACK_CAPABILITY, SNAPSHOT_PROJECTION_CAPABILITY } from '../../rpc/contract'
+import { RPC_MSGPACK_CAPABILITY, SNAPSHOT_PROJECTION_V2_CAPABILITY } from '../../rpc/contract'
 import { acquireOrAttachDaemon, type DaemonController } from '../../web/daemon-controller'
+import { createAppWindow, type AppWindowController } from './app-window'
 import { DesktopStateStore } from './desktop-state'
+import { readDesktopLayoutTheme, writeDesktopLayoutTheme } from './desktop-ui-prefs'
 import { DesktopUpdaterController, type DesktopAutoUpdater } from './desktop-updater'
 import { desktopIdentity, desktopUserDataPath, resolveDesktopChannel } from './desktop-runtime'
 import { readDesktopLoginItem, setDesktopLoginItem } from './desktop-login-item'
@@ -24,7 +37,13 @@ import { createTrayIcon, createTrayStripImage } from './tray-icon'
 import { MenuBarStripRasterizer } from './tray-strip-raster'
 import { disconnectedMenuBarTitle, menuBarTitle } from './tray-presentation'
 import { providerTodayTokens, resolveProviderPins, severity } from '../shared/presentation'
-import { DESKTOP_DOWNLOAD_URL, type DesktopUpdateState } from '../shared/desktop-contract'
+import {
+  DESKTOP_CHANNELS,
+  DESKTOP_DOWNLOAD_URL,
+  type DesktopLayoutTheme,
+  type DesktopUpdateState,
+  type DesktopWindowRoute,
+} from '../shared/desktop-contract'
 
 /** Unified critical band (≤10%), shared by strip, gauge, tooltip and popover. */
 function isCritical(remaining: number | null): boolean {
@@ -101,13 +120,17 @@ async function bootstrap(): Promise<void> {
 
   // Establish the native shell before daemon discovery. An incompatible or
   // starting daemon must result in a recoverable tray state, never a vanished app.
+  const userDataDir = app.getPath('userData')
+  const initialLayoutTheme = readDesktopLayoutTheme(userDataDir)
   const initialSystemMode = effectiveSystemMode(nativeTheme.shouldUseDarkColors)
   const initialTheme = resolveTheme(DEFAULT_APPEARANCE, initialSystemMode)
+  let currentBackground = initialTheme.tokens.chrome
   const state = new DesktopStateStore(
     identity.appName,
     app.getVersion(),
     null,
     screen.getPrimaryDisplay().bounds.width,
+    initialLayoutTheme,
   )
   state.update({
     systemMode: initialSystemMode,
@@ -163,11 +186,88 @@ async function bootstrap(): Promise<void> {
   }
   setToolTip(`${identity.appName} — connecting to daemon`)
   if (process.platform === 'darwin') setTitle('')
-  const popover = createPopoverWindow(tray, rendererUrl, initialTheme.tokens.chrome, {
+  let appWindow: AppWindowController | null = null
+  const isDetachedPopoverVisible = () =>
+    popover.isDetached() && !popover.window.isDestroyed() && popover.window.isVisible()
+  const syncActivationPolicy = () => {
+    if (process.platform !== 'darwin') return
+    const regular = (appWindow?.isVisible() ?? false) || isDetachedPopoverVisible()
+    app.setActivationPolicy(regular ? 'regular' : 'accessory')
+  }
+
+  const popover = createPopoverWindow(tray, rendererUrl, currentBackground, {
+    initialTheme: initialLayoutTheme,
     // Flush state held back while closed so the first frame is current.
-    onBeforeShow: () => state.setVisible(true),
+    onBeforeShow: () => state.setTargetVisible(popover.window.webContents, true),
+    onDetachedChange: (detached, alwaysOnTop) => {
+      state.update({ popoverDetached: detached, popoverAlwaysOnTop: alwaysOnTop })
+      syncActivationPolicy()
+    },
   })
   state.addTarget(popover.window.webContents)
+  const trustedRenderers = new Set<WebContents>([popover.window.webContents])
+  popover.window.webContents.once('destroyed', () => trustedRenderers.delete(popover.window.webContents))
+
+  const ensureAppWindow = (): AppWindowController => {
+    if (appWindow && !appWindow.window.isDestroyed()) return appWindow
+    const created = createAppWindow({
+      rendererUrl,
+      initialBackground: currentBackground,
+      onBeforeShow: () => state.setTargetVisible(created.window.webContents, true),
+      onVisibilityChange: visible => {
+        state.setTargetVisible(created.window.webContents, visible)
+        syncActivationPolicy()
+      },
+      keepRegularActivation: isDetachedPopoverVisible,
+    })
+    appWindow = created
+    const wc = created.window.webContents
+    state.addTarget(wc)
+    trustedRenderers.add(wc)
+    wc.once('destroyed', () => {
+      trustedRenderers.delete(wc)
+      if (appWindow === created) appWindow = null
+      syncActivationPolicy()
+    })
+    wc.on('render-process-gone', (_event, details) => {
+      if (closing || details.reason === 'clean-exit') return
+      console.error('[tokmon] app window renderer process gone', details.reason)
+      wc.reload()
+    })
+    return created
+  }
+
+  const openAppWindow = (route?: DesktopWindowRoute) => {
+    ensureAppWindow().open(route)
+  }
+
+  const navigateWebContents = (wc: WebContents, route: DesktopWindowRoute) => {
+    if (wc.isDestroyed()) return
+    if (wc.isLoading()) {
+      wc.once('did-finish-load', () => {
+        if (!wc.isDestroyed()) wc.send(DESKTOP_CHANNELS.navigateWindow, route)
+      })
+      return
+    }
+    wc.send(DESKTOP_CHANNELS.navigateWindow, route)
+  }
+
+  const setLayoutTheme = (nextTheme: DesktopLayoutTheme) => {
+    writeDesktopLayoutTheme(userDataDir, nextTheme)
+    const current = state.get()
+    const keepDetached = nextTheme === 'deck' && current.popoverDetached
+    state.update({
+      layoutTheme: nextTheme,
+      popoverDetached: keepDetached,
+      popoverAlwaysOnTop: keepDetached ? current.popoverAlwaysOnTop : false,
+    })
+    popover.setLayoutTheme(nextTheme)
+    if (nextTheme === 'deck' && appWindow?.isVisible()) {
+      appWindow.hide()
+      popover.show()
+    }
+    syncActivationPolicy()
+  }
 
   const currentDisplayWidth = () => {
     const bounds = tray.getBounds()
@@ -197,7 +297,9 @@ async function bootstrap(): Promise<void> {
     if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source
     const systemMode = effectiveSystemMode(nativeTheme.shouldUseDarkColors)
     const resolved = resolveTheme(appearance, systemMode)
-    popover.setBackgroundColor(resolved.tokens.chrome)
+    currentBackground = resolved.tokens.chrome
+    popover.setBackgroundColor(currentBackground)
+    appWindow?.setBackgroundColor(currentBackground)
     if (state.get().systemMode !== systemMode) state.update({ systemMode })
   }
   const onNativeThemeUpdated = () => applyAppearance()
@@ -454,8 +556,9 @@ async function bootstrap(): Promise<void> {
               reconnectAttempts: 8,
               onConn,
               encoding: capabilities.includes(RPC_MSGPACK_CAPABILITY) ? 'msgpack' : 'json',
-              // Older daemons predate the projection; main projects locally either way.
-              ...(capabilities.includes(SNAPSHOT_PROJECTION_CAPABILITY) ? { snapshotSurface: 'desktop' as const } : {}),
+              // Older daemons (including v0.38 snapshot-projection-v1) strip table
+              // rows to blank placeholders; request full snapshots and project locally.
+              ...(capabilities.includes(SNAPSHOT_PROJECTION_V2_CAPABILITY) ? { snapshotSurface: 'desktop' as const } : {}),
             })
         rpc = client
         unsubSnapshot = client.subscribeSnapshot(snapshot => {
@@ -510,7 +613,10 @@ async function bootstrap(): Promise<void> {
   }
 
   const disposeIpc = registerDesktopIpc({
-    renderer: popover.window.webContents,
+    isTrustedSender: (sender: WebContents, frame: WebFrameMain | null) =>
+      trustedRenderers.has(sender) && frame === sender.mainFrame,
+    isPopoverSender: (sender: WebContents, frame: WebFrameMain | null) =>
+      sender === popover.window.webContents && frame === sender.mainFrame,
     state,
     getRpc: () => rpc,
     getDashboardUrl: () => daemon?.baseUrl ?? null,
@@ -518,6 +624,9 @@ async function bootstrap(): Promise<void> {
     checkForUpdates: () => updater.checkForUpdates(),
     installUpdate: requestUpdateInstall,
     setPopoverHeight: height => popover.setHeight(height),
+    setLayoutTheme,
+    openAppWindow,
+    setDetached: (detached, alwaysOnTop) => popover.setDetached(detached, alwaysOnTop),
     onConfig: config => {
       applyAppearance(config.appearance)
       applyLaunchAtLogin(config.tray.launchAtLogin)
@@ -528,18 +637,48 @@ async function bootstrap(): Promise<void> {
     onTrayStrip: () => true,
   })
 
-  popover.window.on('show', () => state.setVisible(true))
-  popover.window.on('hide', () => state.setVisible(false))
+  popover.window.on('show', () => {
+    if (!popover.window.isMinimized()) state.setTargetVisible(popover.window.webContents, true)
+    syncActivationPolicy()
+  })
+  popover.window.on('hide', () => {
+    state.setTargetVisible(popover.window.webContents, false)
+    syncActivationPolicy()
+  })
+  popover.window.on('minimize', () => {
+    state.setTargetVisible(popover.window.webContents, false)
+  })
+  popover.window.on('restore', () => {
+    if (popover.window.isVisible()) state.setTargetVisible(popover.window.webContents, true)
+  })
 
   tray.on('click', (_event, bounds) => popover.toggle(bounds))
   tray.on('right-click', () => {
     const current = state.get()
     const connected = rpc !== null && daemon !== null
     const template: MenuItemConstructorOptions[] = [
-      { label: 'Open Tokmon', click: () => popover.show() },
+      {
+        label: 'Open Tokmon',
+        click: () => {
+          if (state.get().layoutTheme === 'deck') popover.show()
+          else openAppWindow('overview')
+        },
+      },
+      {
+        label: 'Settings…',
+        click: () => {
+          if (state.get().layoutTheme === 'deck') {
+            popover.show()
+            navigateWebContents(popover.window.webContents, 'settings')
+          } else {
+            openAppWindow('settings')
+          }
+        },
+      },
       ...current.error ? [{ label: `Daemon unavailable: ${current.error}`, enabled: false }] : [],
       { label: connected ? 'Reconnect daemon' : 'Retry connection', click: () => void connectDaemon(true) },
       { label: 'Open Dashboard', enabled: connected, click: () => { if (daemon) void shell.openExternal(daemon.baseUrl) } },
+      { type: 'separator' },
       current.update.status === 'downloaded'
         ? {
             label: `Restart to Install ${current.update.availableVersion ?? 'Update'}`,
@@ -549,20 +688,20 @@ async function bootstrap(): Promise<void> {
           ? { label: 'Restarting to Install…', enabled: false }
         : current.update.status === 'checking'
           ? { label: 'Checking for Updates…', enabled: false }
-          : current.update.status === 'available'
-            ? { label: `Preparing Update${current.update.availableVersion ? ` ${current.update.availableVersion}` : ''}…`, enabled: false }
-          : current.update.status === 'downloading'
-            ? {
-                label: `Downloading Update${current.update.progressPercent === null ? '…' : ` (${Math.round(current.update.progressPercent)}%)`}`,
-                enabled: false,
-              }
-            : current.update.status === 'disabled'
-              ? { label: 'Updates Available in Installed App', enabled: false }
-              : current.update.status === 'unsupported'
-                ? { label: 'Updates Managed by Package Manager', enabled: false }
-                : current.update.status === 'error'
-                  ? { label: 'Update Failed — Check Again', click: () => void updater.checkForUpdates() }
-                  : { label: 'Check for Updates', click: () => void updater.checkForUpdates() },
+        : current.update.status === 'available'
+          ? { label: `Preparing Update${current.update.availableVersion ? ` ${current.update.availableVersion}` : ''}…`, enabled: false }
+        : current.update.status === 'downloading'
+          ? {
+              label: `Downloading Update${current.update.progressPercent === null ? '…' : ` (${Math.round(current.update.progressPercent)}%)`}`,
+              enabled: false,
+            }
+        : current.update.status === 'disabled'
+          ? { label: 'Updates Available in Installed App', enabled: false }
+        : current.update.status === 'unsupported'
+          ? { label: 'Updates Managed by Package Manager', enabled: false }
+        : current.update.status === 'error'
+          ? { label: 'Update Failed — Check Again', click: () => void updater.checkForUpdates() }
+          : { label: 'Check for Updates…', click: () => void updater.checkForUpdates() },
       // The stalled-download message tells users to "choose Download Latest";
       // the popover has that button, the tray path must offer it too.
       ...current.update.status === 'error'
@@ -615,7 +754,14 @@ async function bootstrap(): Promise<void> {
   // destroyed window (crash, display teardown) must not take the tray with it.
   app.on('window-all-closed', () => {})
 
-  app.on('second-instance', () => popover.show())
+  app.on('second-instance', () => {
+    if (state.get().layoutTheme === 'deck') popover.show()
+    else openAppWindow('overview')
+  })
+  app.on('activate', () => {
+    if (state.get().layoutTheme === 'deck') popover.show()
+    else openAppWindow('overview')
+  })
   app.on('before-quit', event => {
     if (nativeUpdateQuitAllowed) return
     event.preventDefault()

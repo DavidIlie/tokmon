@@ -1,15 +1,19 @@
-import { app, ipcMain, shell, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import { app, ipcMain, shell, type IpcMainInvokeEvent, type WebContents, type WebFrameMain } from 'electron'
 import type { DaemonRpcClient } from '../../client/daemon-rpc-client'
 import type { Config } from '../../config-schema'
 import {
   DASHBOARD_PATHS,
   DESKTOP_CHANNELS,
   DESKTOP_DOWNLOAD_URL,
+  DESKTOP_LAYOUT_THEMES,
+  DESKTOP_WINDOW_ROUTES,
   isTrayStripPayload,
   type DashboardPath,
   type DesktopConfigSaveResult,
+  type DesktopLayoutTheme,
   type DesktopLoginItemState,
   type DesktopRefreshScope,
+  type DesktopWindowRoute,
   type TrayStripPayload,
 } from '../shared/desktop-contract'
 import { dashboardDeepLink } from './dashboard-deep-link'
@@ -17,9 +21,12 @@ import type { DesktopStateStore } from './desktop-state'
 
 const REFRESH_SCOPES = new Set<DesktopRefreshScope>(['all', 'summary', 'table', 'billing', 'peak'])
 const ALLOWED_PATHS = new Set<string>(DASHBOARD_PATHS)
+const ALLOWED_LAYOUT_THEMES = new Set<string>(DESKTOP_LAYOUT_THEMES)
+const ALLOWED_WINDOW_ROUTES = new Set<string>(DESKTOP_WINDOW_ROUTES)
 
 export interface DesktopIpcOptions {
-  renderer: WebContents
+  isTrustedSender(sender: WebContents, frame: WebFrameMain | null): boolean
+  isPopoverSender(sender: WebContents, frame: WebFrameMain | null): boolean
   state: DesktopStateStore
   getRpc(): DaemonRpcClient | null
   getDashboardUrl(): string | null
@@ -27,6 +34,9 @@ export interface DesktopIpcOptions {
   checkForUpdates(): Promise<void>
   installUpdate(): Promise<boolean>
   setPopoverHeight(height: number): void
+  setLayoutTheme(theme: DesktopLayoutTheme): void
+  openAppWindow(route?: DesktopWindowRoute): void
+  setDetached(detached: boolean, alwaysOnTop: boolean): void
   onConfig?(config: Config): void
   /** Reconcile and report the OS login item; called lazily when Settings opens. */
   syncLoginItem(): DesktopLoginItemState
@@ -47,8 +57,13 @@ function conflictConfig(error: unknown): Config | null {
 export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
   const channels = Object.values(DESKTOP_CHANNELS)
   const assertSender = (event: IpcMainInvokeEvent) => {
-    if (event.sender !== opts.renderer || event.senderFrame !== opts.renderer.mainFrame) {
+    if (!opts.isTrustedSender(event.sender, event.senderFrame)) {
       throw new Error('untrusted desktop IPC sender')
+    }
+  }
+  const assertPopoverSender = (event: IpcMainInvokeEvent) => {
+    if (!opts.isPopoverSender(event.sender, event.senderFrame)) {
+      throw new Error('untrusted popover IPC sender')
     }
   }
   const requireRpc = () => {
@@ -59,8 +74,8 @@ export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
 
   ipcMain.handle(DESKTOP_CHANNELS.getState, event => {
     assertSender(event)
-    // The renderer now holds the full state; later patches start from here.
-    return opts.state.deliverAll()
+    // The requesting renderer now holds the full state; later patches start from here.
+    return opts.state.deliverAll(event.sender)
   })
   ipcMain.handle(DESKTOP_CHANNELS.refresh, async (event, scope: unknown) => {
     assertSender(event)
@@ -98,6 +113,30 @@ export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
   ipcMain.handle(DESKTOP_CHANNELS.syncLoginItem, event => {
     assertSender(event)
     return opts.syncLoginItem()
+  })
+  ipcMain.handle(DESKTOP_CHANNELS.setLayoutTheme, (event, theme: unknown) => {
+    assertSender(event)
+    if (typeof theme !== 'string' || !ALLOWED_LAYOUT_THEMES.has(theme)) {
+      throw new Error('invalid desktop layout theme')
+    }
+    opts.setLayoutTheme(theme as DesktopLayoutTheme)
+  })
+  ipcMain.handle(DESKTOP_CHANNELS.openAppWindow, (event, route: unknown) => {
+    assertSender(event)
+    if (route !== undefined && (typeof route !== 'string' || !ALLOWED_WINDOW_ROUTES.has(route))) {
+      throw new Error('invalid desktop window route')
+    }
+    opts.openAppWindow(route as DesktopWindowRoute | undefined)
+  })
+  ipcMain.handle(DESKTOP_CHANNELS.setDetached, (event, detached: unknown, alwaysOnTop: unknown) => {
+    assertPopoverSender(event)
+    if (typeof detached !== 'boolean') {
+      throw new Error('invalid detached state')
+    }
+    if (alwaysOnTop !== undefined && typeof alwaysOnTop !== 'boolean') {
+      throw new Error('invalid always-on-top state')
+    }
+    opts.setDetached(detached, Boolean(alwaysOnTop))
   })
   ipcMain.handle(DESKTOP_CHANNELS.retryConnection, async event => {
     assertSender(event)
@@ -138,7 +177,7 @@ export function registerDesktopIpc(opts: DesktopIpcOptions): () => void {
     return opts.onTrayStrip?.(payload) ?? false
   })
   ipcMain.handle(DESKTOP_CHANNELS.setPopoverHeight, (event, height: unknown) => {
-    assertSender(event)
+    assertPopoverSender(event)
     if (typeof height !== 'number' || !Number.isFinite(height)) throw new Error('invalid popover height')
     opts.setPopoverHeight(height)
   })

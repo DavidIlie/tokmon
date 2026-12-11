@@ -1,13 +1,23 @@
 import type { Config, WebSnapshot } from '../../web/contract'
 
+export const DESKTOP_LAYOUT_THEMES = ['deck', 'mac', 'topbar'] as const
+export type DesktopLayoutTheme = typeof DESKTOP_LAYOUT_THEMES[number]
+
+export const DESKTOP_WINDOW_ROUTES = ['overview', 'providers', 'models', 'history', 'settings'] as const
+export type DesktopWindowRoute = typeof DESKTOP_WINDOW_ROUTES[number]
+
 export const DESKTOP_CHANNELS = {
   getState: 'tokmon:desktop:get-state',
   state: 'tokmon:desktop:state',
   statePatch: 'tokmon:desktop:state-patch',
   popoverHidden: 'tokmon:desktop:popover-hidden',
+  navigateWindow: 'tokmon:desktop:navigate-window',
   refresh: 'tokmon:desktop:refresh',
   setConfig: 'tokmon:desktop:set-config',
   syncLoginItem: 'tokmon:desktop:sync-login-item',
+  setLayoutTheme: 'tokmon:desktop:set-layout-theme',
+  openAppWindow: 'tokmon:desktop:open-app-window',
+  setDetached: 'tokmon:desktop:set-detached',
   retryConnection: 'tokmon:desktop:retry-connection',
   openDashboard: 'tokmon:desktop:open-dashboard',
   openDownloadPage: 'tokmon:desktop:open-download-page',
@@ -121,6 +131,12 @@ export interface DesktopState {
   displayWidthPt: number
   /** Effective OS appearance forwarded by Electron; auto themes resolve from this live value. */
   systemMode: 'light' | 'dark'
+  /** Active desktop shell theme: Command Deck (680px), Mac App (400px + sidebar window), or Top Bar (440px + top-nav window). */
+  layoutTheme: DesktopLayoutTheme
+  /** True when the Command Deck popover is detached as a movable floating window. */
+  popoverDetached: boolean
+  /** True when a detached Command Deck window is pinned above other windows. */
+  popoverAlwaysOnTop: boolean
   /** Accounts with activity inside `tray.activeTimeoutMin` — emphasis only, never reorders. */
   activeAccountIds: string[]
   error: string | null
@@ -138,9 +154,14 @@ export interface DesktopApi {
   subscribePatch(listener: (patch: DesktopStatePatch) => void): () => void
   /** Fired after every native popover hide so renderer navigation resets. */
   subscribePopoverHidden(listener: () => void): () => void
+  /** Fired on the native app window when tray/popover requests a specific route. */
+  subscribeNavigate(listener: (route: DesktopWindowRoute) => void): () => void
   refresh(scope?: DesktopRefreshScope): Promise<void>
   setConfig(config: Config, expectedRevision: number): Promise<DesktopConfigSaveResult>
   syncLoginItem(): Promise<DesktopLoginItemState>
+  setLayoutTheme(theme: DesktopLayoutTheme): Promise<void>
+  openAppWindow(route?: DesktopWindowRoute): Promise<void>
+  setDetached(detached: boolean, alwaysOnTop?: boolean): Promise<void>
   retryConnection(): Promise<void>
   openDashboard(path?: DashboardPath): Promise<void>
   openDownloadPage(): Promise<void>

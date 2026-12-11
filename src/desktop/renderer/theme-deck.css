@@ -1,0 +1,922 @@
+/* Theme 1 — Command Deck. A 212px rail beside a scrolling stage, in one surface.
+ * Every selector is `.dk-*`, and every colour comes from Tokmon's theme tokens, so
+ * the deck follows light, dark and each preset without a rule of its own.
+ * Motion: strong ease-out, 0.97 press, hover gated to real pointers, nothing on
+ * keyboard navigation or the palette. */
+
+.dk-deck {
+  /* Surfaces derived from the palette: ink washes read on any window colour. */
+  --dk-rail: color-mix(in oklab, var(--window), black 22%);
+  --dk-raise: color-mix(in oklab, var(--text-1) 5%, transparent);
+  --dk-raise-2: color-mix(in oklab, var(--text-1) 9%, transparent);
+  --dk-edge: color-mix(in oklab, var(--text-1) 12%, transparent);
+  --dk-float: color-mix(in oklab, var(--text-1) 5%, var(--window));
+  --dk-scrim: color-mix(in oklab, var(--window) 58%, transparent);
+  --dk-press: 140ms;
+
+  position: relative;
+  display: flex;
+  width: 100%;
+  /* Fallback only: the component sizes the deck to the frame that clips it. */
+  height: 100vh;
+  min-height: 420px;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--window);
+  color: var(--text-1);
+  font-size: 13px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  text-rendering: optimizeLegibility;
+}
+
+.dk-deck[data-detached="false"] {
+  height: auto;
+  max-height: 100vh;
+}
+
+:root[data-theme-mode="light"] .dk-deck {
+  --dk-rail: color-mix(in oklab, var(--window), black 4%);
+}
+
+/* One hairline around the whole deck, above both panes. The shell clips the deck
+   to the window's corners, so only this ring carries the radius. */
+.dk-deck::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  border-radius: var(--radius-window, 12px);
+  box-shadow: inset 0 0 0 1px var(--dk-edge);
+  pointer-events: none;
+}
+
+.dk-g {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.dk-mono {
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+  background: var(--dk-raise-2);
+  color: var(--text-2);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 1;
+}
+
+.dk-cap {
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.dk-cost { color: var(--cost); }
+
+.dk-kbd {
+  flex: none;
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: var(--dk-raise);
+  box-shadow: inset 0 0 0 1px var(--divider);
+  color: var(--text-3);
+  font: 500 10.5px/1 inherit;
+  font-family: inherit;
+  white-space: nowrap;
+}
+
+.dk-sp { flex: 1; }
+
+/* ── Live dot ─────────────────────────────────────────────────────────────── */
+.dk-live {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.dk-live::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: dk-pulse 2.4s var(--ease-out) infinite;
+}
+
+@keyframes dk-pulse {
+  from { transform: scale(1); opacity: 0.55; }
+  70%, to { transform: scale(2.8); opacity: 0; }
+}
+
+/* ── Meter ────────────────────────────────────────────────────────────────── */
+.dk-meter {
+  display: block;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--track);
+}
+
+.dk-meter i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transition: transform 240ms var(--ease-out);
+}
+
+.dk-meter[data-lv="warn"] i { background: var(--warn); }
+.dk-meter[data-lv="crit"] i { background: var(--crit); }
+
+/* ── Left rail ────────────────────────────────────────────────────────────── */
+.dk-rail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 212px;
+  min-height: 0;
+  padding: 10px;
+  border-right: 1px solid var(--divider);
+  background: var(--dk-rail);
+}
+
+.dk-rail-top {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+}
+
+.dk-wordmark {
+  flex: none;
+  width: 52px;
+  padding-left: 4px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.dk-search {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 5px 0 8px;
+  border-radius: 7px;
+  background: var(--dk-raise);
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: left;
+  transition: transform var(--dk-press) var(--ease-out), background-color 150ms ease;
+}
+
+.dk-search > span { flex: 1; }
+.dk-search-g { display: block; flex: none; width: 13px; height: 13px; }
+.dk-search:active { transform: scale(0.97); }
+
+.dk-sum {
+  flex: none;
+  padding: 18px 10px 14px;
+}
+
+.dk-sum-n {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.dk-sum-n b {
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+
+.dk-sum-n span { color: var(--text-2); font-size: 12px; }
+.dk-sum-c { margin-top: 3px; color: var(--text-3); font-size: 12.5px; }
+.dk-sum-c b { color: var(--cost); font-weight: 500; }
+
+.dk-nav {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* One pill slides between rows on a click and jumps on a key press. */
+.dk-nav-pill {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 38px;
+  border-radius: 8px;
+  background: var(--dk-raise-2);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 220ms var(--ease-out);
+}
+
+/* Not positioned on purpose: rows measure their offset against .dk-nav. */
+.dk-nav-scroll {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 38px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.dk-nav-scroll::-webkit-scrollbar { display: none; }
+
+.dk-nav-item {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--text-2);
+  text-align: left;
+  transition: transform var(--dk-press) var(--ease-out), color 150ms ease;
+}
+
+.dk-nav-item:active { transform: scale(0.97); }
+/* Inset ring: the provider list clips anything drawn outside its rows. */
+.dk-nav-item:focus-visible { outline-offset: -2px; }
+.dk-nav-item[aria-current="page"] { color: var(--text-1); }
+.dk-nav-item .dk-g { opacity: 0.9; }
+
+.dk-nav-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-nav-name em {
+  margin-left: 5px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.dk-nav-prov { padding-bottom: 7px; }
+.dk-nav-pct { color: var(--text-2); font-size: 12px; }
+.dk-nav-item[aria-current="page"] .dk-nav-pct { color: var(--text-1); }
+
+.dk-nav-meter {
+  position: absolute;
+  right: 10px;
+  bottom: 7px;
+  left: 35px;
+  height: 2px;
+}
+
+.dk-nav-live {
+  position: absolute;
+  top: 6px;
+  left: 23px;
+  box-shadow: 0 0 0 2px var(--dk-rail);
+}
+
+.dk-nav-sec {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  height: 30px;
+  padding: 0 10px 7px;
+}
+
+.dk-nav-gap { flex: 1; min-height: 6px; }
+
+/* ── Right stage ──────────────────────────────────────────────────────────── */
+.dk-stage {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  container: dk-stage / inline-size;
+}
+
+.dk-tb {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 52px;
+  padding: 4px 14px 0 24px;
+}
+
+.dk-tb h1 {
+  min-width: 0;
+  margin: 0 4px 0 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-tb-space { flex: 1; }
+
+.dk-tb-btn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: transform var(--dk-press) var(--ease-out), background-color 150ms ease, color 150ms ease;
+}
+
+.dk-tb-btn:active { transform: scale(0.97); }
+.dk-tb-btn[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); }
+.dk-tb-g { display: block; flex: none; width: 15px; height: 15px; }
+
+.dk-tb-btn[data-busy] .dk-tb-spin { animation: dk-spin 700ms linear infinite; }
+
+@keyframes dk-spin { to { transform: rotate(360deg); } }
+
+.dk-tb-detach {
+  padding: 0 6px 0 11px;
+  background: var(--dk-raise);
+  color: var(--text-1);
+}
+
+.dk-tb-arrow {
+  display: block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+  transition: transform 240ms cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+.dk-deck[data-detached="true"] .dk-tb-arrow { transform: rotate(-90deg); }
+
+.dk-tb-chip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  border-radius: 99px;
+  box-shadow: inset 0 0 0 1px var(--divider);
+  color: var(--text-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+  transition: transform var(--dk-press) var(--ease-out), color 150ms ease, background-color 150ms ease;
+}
+
+.dk-tb-chip:active { transform: scale(0.97); }
+.dk-tb-chip[aria-pressed="true"] { background: var(--accent-tint); box-shadow: none; color: var(--accent); }
+.dk-tb-chip-g { display: block; flex: none; width: 11px; height: 11px; }
+
+/* Docked, the header holds five controls in 430px: the chip keeps only its glyph. */
+@container dk-stage (width < 560px) {
+  .dk-tb-chip { padding: 0 6px; }
+  .dk-tb-chip > span { display: none; }
+}
+
+/* Detached, the header and the rail's top row move the window. */
+.dk-deck[data-detached="true"] .dk-tb,
+.dk-deck[data-detached="true"] .dk-rail-top { -webkit-app-region: drag; }
+
+.dk-deck[data-detached="true"] .dk-tb-btn,
+.dk-deck[data-detached="true"] .dk-tb-chip,
+.dk-deck[data-detached="true"] .dk-search,
+.dk-pal { -webkit-app-region: no-drag; }
+
+.dk-view {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 17px 22px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.dk-view:focus { outline: none; }
+
+.dk-block + .dk-block { margin-top: 18px; }
+
+.dk-block-cap {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 2px 8px;
+}
+
+.dk-block-cap span {
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.dk-card {
+  border-radius: 10px;
+  background: var(--card);
+}
+
+/* Light cards sit one step off the window; a hairline keeps their edge. */
+:root[data-theme-mode="light"] .dk-card { box-shadow: inset 0 0 0 0.5px var(--divider); }
+
+.dk-quiet {
+  margin: 0;
+  padding: 2px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.dk-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 14px 2px 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.dk-foot[data-warn] { color: var(--warn); }
+
+.dk-link {
+  flex: none;
+  padding: 4px 2px;
+  border-radius: 4px;
+  color: var(--text-3);
+  font-size: 12px;
+  transition: transform var(--dk-press) var(--ease-out), color 150ms ease;
+}
+
+.dk-link:active { transform: scale(0.97); }
+
+.dk-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  background: var(--dk-raise-2);
+  font-size: 12px;
+  white-space: nowrap;
+  transition: transform var(--dk-press) var(--ease-out), background-color 150ms ease;
+}
+
+.dk-btn:active { transform: scale(0.97); }
+
+.dk-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 40px 2px 0;
+}
+
+.dk-empty b { font-size: 14px; font-weight: 600; }
+.dk-empty p { max-width: 340px; margin: 0 0 8px; color: var(--text-2); font-size: 12.5px; }
+
+/* ── Overview ─────────────────────────────────────────────────────────────── */
+.dk-hero {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  padding: 2px 2px 0;
+}
+
+.dk-hero-n {
+  margin: 4px 0 3px;
+  font-size: 31px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
+}
+
+.dk-hero-s { color: var(--text-2); font-size: 12px; }
+
+.dk-chart { padding: 14px 16px 12px; }
+
+.dk-chart-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.dk-chart-h b { font-weight: 500; }
+.dk-chart-h span { color: var(--text-2); }
+
+.dk-bars {
+  display: flex;
+  align-items: flex-end;
+  height: 126px;
+  margin: 12px -3px 0;
+}
+
+/* Bars touch so the pointer never falls into a gap between two days. */
+.dk-bar {
+  display: flex;
+  flex: 1;
+  align-items: flex-end;
+  height: 100%;
+  padding: 0 3px;
+}
+
+.dk-bar i {
+  display: block;
+  width: 100%;
+  min-height: 2px;
+  border-radius: 3px 3px 1px 1px;
+  background: var(--accent);
+  opacity: 0.38;
+}
+
+.dk-bar[data-now] i { opacity: 1; }
+.dk-bars[data-hot] .dk-bar i { opacity: 0.26; }
+.dk-bars[data-hot] .dk-bar[data-hot] i { opacity: 1; }
+
+.dk-chart-x {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 7px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.dk-chart-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 10px;
+  height: 92px;
+  margin-top: 12px;
+}
+
+.dk-chart-empty p { margin: 0; color: var(--text-3); font-size: 12px; }
+.dk-chart-base { height: 2px; border-radius: 99px; background: var(--track); }
+
+.dk-head-list { margin: 0 -10px; }
+
+.dk-head-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 110px 62px;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  text-align: left;
+  transition: transform var(--dk-press) var(--ease-out), background-color 150ms ease;
+}
+
+/* A full-width row scales less: 0.97 across 450px reads as a jump. */
+.dk-head-row:active { transform: scale(0.985); }
+
+.dk-head-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-head-name small { margin-left: 6px; color: var(--text-3); font-size: 11.5px; }
+
+.dk-head-left {
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* ── Provider ─────────────────────────────────────────────────────────────── */
+.dk-ph {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 2px 16px;
+}
+
+.dk-ph-ico {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--card);
+}
+
+.dk-ph-ico .dk-g { width: 18px; height: 18px; }
+.dk-ph-t { flex: 1; min-width: 0; }
+
+.dk-ph-t h2 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+.dk-ph-t h2 > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-ph-t p {
+  margin: 1px 0 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-tag {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--divider);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.dk-ph-r { flex: none; text-align: right; white-space: nowrap; }
+
+.dk-ph-r b {
+  display: block;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.dk-ph-r span { color: var(--text-2); font-size: 12px; }
+
+.dk-acc { position: relative; padding: 12px 14px 13px; }
+.dk-acc + .dk-acc { margin-top: 10px; }
+
+/* Rings the account a palette jump landed on, once. Opacity only. */
+.dk-acc[data-flash]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  animation: dk-flash 1100ms var(--ease-out);
+}
+
+@keyframes dk-flash { from { opacity: 1; } to { opacity: 0; } }
+
+.dk-acc-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 20px;
+  margin-bottom: 8px;
+}
+
+.dk-acc-h > b {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-acc-plan { flex: none; color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.dk-acc-day { flex: none; color: var(--text-2); font-size: 12px; white-space: nowrap; }
+.dk-acc-day b { color: var(--cost); font-weight: 500; }
+
+.dk-note {
+  margin: 0 0 8px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.dk-note[data-tone="warn"] { color: var(--warn); }
+.dk-note[data-tone="crit"] { color: var(--crit); }
+
+/* One grid per account, so every window's label, bar, percent and reset line up
+   and the label column is exactly as wide as its longest label. */
+.dk-wins {
+  display: grid;
+  grid-template-columns: fit-content(140px) minmax(0, 1fr) 38px 110px;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+
+.dk-wins[data-dim] { opacity: 0.5; }
+.dk-wins > .dk-quiet { grid-column: 1 / -1; }
+.dk-win { display: contents; }
+
+.dk-win-k {
+  min-width: 44px;
+  min-height: 20px;
+  overflow: hidden;
+  color: var(--text-2);
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-win-p { font-weight: 500; text-align: right; }
+.dk-win-v { grid-column: 2 / 4; color: var(--text-1); text-align: right; white-space: nowrap; }
+
+.dk-win-r {
+  overflow: hidden;
+  color: var(--text-2);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-tiles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dk-tile { padding: 10px 12px 11px; }
+
+.dk-tile b {
+  display: block;
+  margin-top: 4px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.dk-tile span { color: var(--text-2); font-size: 11.5px; }
+
+.dk-model {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.dk-model > span:first-child {
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-model b { font-weight: 500; text-align: right; }
+
+/* ── Command palette (no open, close or filter animation) ─────────────────── */
+.dk-pal {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  background: var(--dk-scrim);
+}
+
+.dk-pal-box {
+  width: min(420px, calc(100% - 48px));
+  margin: 58px auto 0;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--dk-float);
+  box-shadow: 0 24px 56px -12px rgb(0 0 0 / 36%), 0 8px 20px var(--shadow), inset 0 0 0 1px var(--dk-edge);
+}
+
+.dk-pal-in {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 46px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--divider);
+  color: var(--text-3);
+}
+
+.dk-pal-in input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 14px;
+}
+
+.dk-pal-in input:focus-visible { outline: none; }
+.dk-pal-in input::placeholder { color: var(--text-3); }
+
+.dk-pal-list {
+  max-height: 296px;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.dk-pal-it {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.dk-pal-it[aria-selected="true"] { background: var(--dk-raise-2); }
+.dk-pal-it .dk-g { color: var(--text-2); }
+.dk-pal-it > span { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dk-pal-it small {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dk-pal-none {
+  padding: 18px 10px;
+  color: var(--text-3);
+  text-align: center;
+}
+
+/* ── Hover, only where a pointer can hover ────────────────────────────────── */
+@media (hover: hover) and (pointer: fine) {
+  .dk-nav-item:hover { color: var(--text-1); }
+  .dk-search:hover,
+  .dk-tb-btn:hover { background: var(--dk-raise-2); }
+  .dk-tb-btn[aria-pressed="true"]:hover { background: var(--accent-tint); }
+  .dk-tb-chip:hover { color: var(--text-1); }
+  .dk-tb-chip[aria-pressed="true"]:hover { color: var(--accent); }
+  .dk-head-row:hover { background: var(--card-hover); }
+  .dk-btn:hover { background: var(--track); }
+  .dk-link:hover { color: var(--text-1); }
+}
+
+/* ── Reduced motion: keep colour and opacity, drop movement ───────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .dk-nav-pill,
+  .dk-meter i,
+  .dk-tb-arrow { transition: none; }
+  .dk-live::after { animation: none; opacity: 0; }
+  .dk-tb-btn[data-busy] .dk-tb-spin { animation: none; opacity: 0.45; }
+  .dk-search:active,
+  .dk-nav-item:active,
+  .dk-tb-btn:active,
+  .dk-tb-chip:active,
+  .dk-head-row:active,
+  .dk-link:active,
+  .dk-btn:active { transform: none; }
+}
+
+@media (forced-colors: active) {
+  .dk-meter { border: 1px solid CanvasText; }
+  .dk-meter i,
+  .dk-bar i { forced-color-adjust: none; background: Highlight; }
+  .dk-nav-item[aria-current="page"] { outline: 1px solid Highlight; outline-offset: -1px; }
+  .dk-pal-it[aria-selected="true"] { outline: 1px solid Highlight; outline-offset: -1px; }
+}

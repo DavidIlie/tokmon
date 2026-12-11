@@ -1,54 +1,95 @@
 import type { BillingResult } from '../providers/types'
+import { dayKey, resolveTimezone } from '../tz'
 import type { DashboardData, TableData, TableRow } from '../types'
 import type { WebAccount, WebSnapshot } from './contract'
 
 const MAX_DESKTOP_DASHBOARD_SERIES = 30
-
-const SENTINEL_TABLE_ROW: TableRow = {
-  label: '',
-  models: [],
-  input: 0,
-  output: 0,
-  cacheCreate: 0,
-  cacheRead: 0,
-  cacheSavings: 0,
-  total: 0,
-  cost: 0,
-  count: 0,
-  breakdown: [],
-}
+const MAX_DESKTOP_DAILY_ROWS = 30
+const MAX_DESKTOP_MONTHLY_ROWS = 6
 
 const EMPTY_ROWS: TableRow[] = []
-const SENTINEL_ROWS: TableRow[] = [SENTINEL_TABLE_ROW]
 
-/**
- * Eight stable `TableData` sentinels indexed by the 3-bit presence mask
- * `(hasDaily | hasWeekly << 1 | hasMonthly << 2)`. Memoizing per boolean triple
- * keeps `table` referentially identical across 5-minute table refreshes so the
- * delta encoder emits zero table upserts once history presence is unchanged.
- */
-const SENTINEL_TABLES: readonly TableData[] = Array.from({ length: 8 }, (_, mask) => ({
-  daily: (mask & 1) !== 0 ? SENTINEL_ROWS : EMPTY_ROWS,
-  weekly: (mask & 2) !== 0 ? SENTINEL_ROWS : EMPTY_ROWS,
-  monthly: (mask & 4) !== 0 ? SENTINEL_ROWS : EMPTY_ROWS,
-}))
+interface CachedTableProjection {
+  readonly cutoffKey: string
+  readonly table: TableData
+}
 
 const projectedSnapshots = new WeakMap<WebSnapshot, WebSnapshot>()
+const projectedTables = new WeakMap<TableData, CachedTableProjection>()
 const projectedDashboards = new WeakMap<DashboardData, DashboardData>()
 const projectedBillingWithQuotas = new WeakMap<BillingResult, BillingResult>()
 const projectedBillingWithoutQuotas = new WeakMap<BillingResult, BillingResult>()
+
+function calendarCutoffs(generatedAt: number, tz: string | undefined): {
+  dailyCutoff: string
+  monthlyCutoff: string
+  cutoffKey: string
+} {
+  const refTs = Number.isFinite(generatedAt) && generatedAt > 0 ? generatedAt : Date.now()
+  const resolvedTz = resolveTimezone(tz)
+  const today = dayKey(refTs, resolvedTz)
+  const [year, month, day] = today.split('-').map(Number)
+  const y = year || 1970
+  const m = month || 1
+  const d = day || 1
+  const dailyCutoff = new Date(Date.UTC(y, m - 1, d - (MAX_DESKTOP_DAILY_ROWS - 1))).toISOString().slice(0, 10)
+  const monthlyCutoff = new Date(Date.UTC(y, m - 1 - (MAX_DESKTOP_MONTHLY_ROWS - 1), 1)).toISOString().slice(0, 7)
+  return { dailyCutoff, monthlyCutoff, cutoffKey: `${dailyCutoff}|${monthlyCutoff}` }
+}
+
+function filterRecentRows(rows: TableRow[], cutoff: string, maxRows: number): TableRow[] {
+  if (rows.length === 0) return rows
+  let firstRecent = 0
+  let needsFilter = false
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]!.label < cutoff) {
+      needsFilter = true
+      if (firstRecent === i) firstRecent = i + 1
+    }
+  }
+  if (!needsFilter) {
+    return rows.length > maxRows ? rows.slice(-maxRows) : rows
+  }
+  // Fast path for chronologically sorted rows (the common case): slice from firstRecent.
+  let monotonicSuffix = true
+  for (let i = firstRecent; i < rows.length; i += 1) {
+    if (rows[i]!.label < cutoff) {
+      monotonicSuffix = false
+      break
+    }
+  }
+  const filtered = monotonicSuffix
+    ? rows.slice(firstRecent)
+    : rows.filter(row => row.label >= cutoff)
+  return filtered.length > maxRows ? filtered.slice(-maxRows) : filtered
+}
 
 export function hasAccountTableHistory(account: Pick<WebAccount, 'table'>): boolean {
   const table = account.table
   return table !== null && (table.daily.length > 0 || table.weekly.length > 0 || table.monthly.length > 0)
 }
 
-function projectTable(table: TableData | null): TableData | null {
+function projectTable(
+  table: TableData | null,
+  dailyCutoff: string,
+  monthlyCutoff: string,
+  cutoffKey: string,
+): TableData | null {
   if (table === null) return null
-  const mask = (table.daily.length > 0 ? 1 : 0)
-    | (table.weekly.length > 0 ? 2 : 0)
-    | (table.monthly.length > 0 ? 4 : 0)
-  return SENTINEL_TABLES[mask]!
+  const cached = projectedTables.get(table)
+  if (cached && cached.cutoffKey === cutoffKey) return cached.table
+
+  const daily = filterRecentRows(table.daily, dailyCutoff, MAX_DESKTOP_DAILY_ROWS)
+  const weekly = table.weekly.length > 0 ? EMPTY_ROWS : table.weekly
+  const monthly = filterRecentRows(table.monthly, monthlyCutoff, MAX_DESKTOP_MONTHLY_ROWS)
+  if (daily === table.daily && weekly === table.weekly && monthly === table.monthly) {
+    projectedTables.set(table, { cutoffKey, table })
+    return table
+  }
+
+  const projected: TableData = { daily, weekly, monthly }
+  projectedTables.set(table, { cutoffKey, table: projected })
+  return projected
 }
 
 function projectDashboard(dashboard: DashboardData | null): DashboardData | null {
@@ -85,8 +126,13 @@ function projectBilling(billing: BillingResult | null, hasQuotas: boolean): Bill
   return projected
 }
 
-function projectAccountForDesktop(account: WebAccount): WebAccount {
-  const table = projectTable(account.table)
+function projectAccountForDesktop(
+  account: WebAccount,
+  dailyCutoff: string,
+  monthlyCutoff: string,
+  cutoffKey: string,
+): WebAccount {
+  const table = projectTable(account.table, dailyCutoff, monthlyCutoff, cutoffKey)
   const dashboard = projectDashboard(account.dashboard)
   const billing = projectBilling(account.billing, account.quotas !== undefined)
   if (table === account.table && dashboard === account.dashboard && billing === account.billing) {
@@ -101,19 +147,23 @@ function projectAccountForDesktop(account: WebAccount): WebAccount {
 }
 
 /**
- * Strip web-only heavy fields (full history tables, billing activity/modelSpend,
- * redundant raw metrics when canonical `quotas` are present, oversized sparklines,
- * and Claude peak status) for desktop surfaces. Results are WeakMap-cached per
- * snapshot and section so N desktop subscribers share one projection and delta
- * encoders preserve O(1) reference equality.
+ * Trim web-only heavy fields (bounding daily tables to the last 30 calendar
+ * days with breakdown intact, stripping weekly tables, bounding monthly tables
+ * to the last 6 calendar months, stripping billing activity/modelSpend,
+ * trimming redundant raw metrics when canonical `quotas` are present, capping
+ * sparklines, and dropping Claude peak status) for desktop surfaces. Results
+ * are WeakMap-cached per snapshot and section (keyed by cutoff labels) so N
+ * desktop subscribers share one projection and delta encoders preserve O(1)
+ * reference equality when sections are unchanged.
  */
 export function projectSnapshotForDesktop(snapshot: WebSnapshot): WebSnapshot {
   const cached = projectedSnapshots.get(snapshot)
   if (cached) return cached
 
+  const { dailyCutoff, monthlyCutoff, cutoffKey } = calendarCutoffs(snapshot.generatedAt, snapshot.tz)
   let accountsChanged = false
   const accounts = snapshot.accounts.map((account) => {
-    const projected = projectAccountForDesktop(account)
+    const projected = projectAccountForDesktop(account, dailyCutoff, monthlyCutoff, cutoffKey)
     if (projected !== account) accountsChanged = true
     return projected
   })
