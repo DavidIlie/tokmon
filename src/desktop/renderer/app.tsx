@@ -1,32 +1,34 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   setDetectedAccountExcluded,
   type Config,
-  type DesktopHeaderStyle,
   type WebAccount,
   type WebSnapshot,
 } from '../../web/contract'
-import type { DashboardPath, DesktopLoginItemState, DesktopState, DesktopUpdateState } from '../shared/desktop-contract'
-import { accountIdentity, matchesPrivacyShortcut } from './privacy'
-import { initialExpandedProviders, writeExpandedProviders } from './disclosure-state'
 import {
-  groupByProvider,
-  MAX_PINS,
-  overviewFocusProviders,
-  providerOverviewMetrics,
-  readProviderPins,
-  resolveHeaderStyle,
-  resolveProviderPins,
-  togglePin,
-  type OverviewScope,
-} from './presentation'
-import { ProviderCard } from './provider-card'
-import { ColdState, EmptyState, Footer, UpdateReady } from './desktop-chrome'
-import { OverviewHeader } from './overview-header'
-import { DesktopSettings, MenuBarSettings, ProvidersSettings, SettingsHub, ThemeSettings } from './desktop-settings'
+  DESKTOP_WINDOW_ROUTES,
+  type DashboardPath,
+  type DesktopLayoutTheme,
+  type DesktopState,
+  type DesktopUpdateState,
+  type DesktopWindowRoute,
+} from '../shared/desktop-contract'
+import { accountIdentity, matchesPrivacyShortcut } from './privacy'
+import { MAX_PINS, readProviderPins, resolveProviderPins, togglePin } from './presentation'
+import { ColdState, UpdateReady } from './desktop-chrome'
 import { OptimisticConfigUpdates } from './config-updates'
 import { applyDesktopTheme } from './theme'
 import { releasePopoverFocus } from './popover-focus'
+import type { DesktopSurfaceProps } from './theme-props'
+
+// A window only ever shows one theme, so each loads as its own chunk. It also
+// keeps this module importable under plain Node (the pin tests import it): the
+// themes pull in CSS, which only the bundler understands.
+const CommandDeckView = lazy(() => import('./theme-deck').then(module => ({ default: module.CommandDeckView })))
+const MacGlancePopover = lazy(() => import('./theme-mac').then(module => ({ default: module.MacGlancePopover })))
+const MacAppWindow = lazy(() => import('./theme-mac').then(module => ({ default: module.MacAppWindow })))
+const TopBarGlancePopover = lazy(() => import('./theme-topbar').then(module => ({ default: module.TopBarGlancePopover })))
+const TopBarAppWindow = lazy(() => import('./theme-topbar').then(module => ({ default: module.TopBarAppWindow })))
 
 function Toast({ message }: { message: string }) {
   return <div className="toast" role="status">{message}</div>
@@ -70,10 +72,6 @@ export function snapshotWithAccountPolicy(snapshot: WebSnapshot, config: Config)
   }
 }
 
-export function measuredPopoverHeight(contentHeight: number, chromeHeights: readonly number[]): number {
-  return Math.ceil(contentHeight + chromeHeights.reduce((total, height) => total + height, 0))
-}
-
 export function pinProviderFromCard(
   pins: readonly string[],
   providerId: string,
@@ -97,64 +95,62 @@ export function pinProviderPreservingStoredPins(
   return pinProviderFromCard(uniqueStored.length > 0 ? uniqueStored : effectivePins, providerId, replaceLast)
 }
 
-type Surface = 'usage' | 'settings' | 'theme' | 'menubar' | 'providers' | 'desktop'
+/** Which native window this renderer is in, and the route it was opened on. */
+function readLaunch(): { isAppWindow: boolean; route: DesktopWindowRoute } {
+  const params = new URLSearchParams(window.location.search)
+  const requested = params.get('route') as DesktopWindowRoute | null
+  return {
+    isAppWindow: params.get('surface') === 'window',
+    route: requested && DESKTOP_WINDOW_ROUTES.includes(requested) ? requested : 'overview',
+  }
+}
+
+const overflowsY = new WeakMap<Element, boolean>()
 
 /**
- * The header layout is a popover-local preference: localStorage is authoritative,
- * so switching always sticks (even against an older daemon whose config has no
- * such field) and never costs a config revision on every click.
+ * Scroll regions a theme keeps inside its popover. A theme capped at the window
+ * height hides its overflow in one of these, so the content box alone would
+ * under-report the height the popover wants.
  */
-export const HEADER_STYLE_KEY = 'tokmon:desktop:header-style'
-
-export function readStoredHeaderStyle(storage: Pick<Storage, 'getItem'>): DesktopHeaderStyle | null {
-  try { return resolveHeaderStyle(storage.getItem(HEADER_STYLE_KEY)) } catch { return null }
+function scrollRegions(root: HTMLElement): HTMLElement[] {
+  const regions: HTMLElement[] = []
+  for (const element of root.querySelectorAll<HTMLElement>('*')) {
+    let scrolls = overflowsY.get(element)
+    if (scrolls === undefined) {
+      const overflow = element.tagName === 'TEXTAREA' || element.tagName === 'SELECT'
+        ? 'visible'
+        : getComputedStyle(element).overflowY
+      scrolls = overflow === 'auto' || overflow === 'scroll'
+      overflowsY.set(element, scrolls)
+    }
+    if (scrolls) regions.push(element)
+  }
+  return regions
 }
 
-function writeStoredHeaderStyle(storage: Pick<Storage, 'setItem'>, style: DesktopHeaderStyle): void {
-  try { storage.setItem(HEADER_STYLE_KEY, style) } catch {}
-}
-
-const NO_SCROLL_EDGES = { up: false, down: false }
 const UPDATE_DISABLED: DesktopUpdateState = { status: 'disabled', availableVersion: null, progressPercent: null, error: null }
-const LOGIN_ITEM_UNKNOWN: DesktopLoginItemState = { status: 'development', enabled: false, error: null }
 const SAVE_FAILED = 'Couldn’t save desktop settings. Try again.'
-/** Everything whose size decides the popover height or the list's scroll edges. */
-const MEASURED = '.sections, .sections-content, .settings-view, .cold, .overview-header, .update-ready, .footer'
+const noop = () => {}
 
 // ── App ──────────────────────────────────────────────────────────────────────
 export function App() {
+  const [{ isAppWindow, route: launchRoute }] = useState(readLaunch)
   const [state, setState] = useState<DesktopState | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const [toast, setToast] = useState<string | null>(null)
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
-  const [surface, setSurface] = useState<Surface>('usage')
-  const [scope, setScope] = useState<OverviewScope>('overview')
-  const [localHeaderStyle, setLocalHeaderStyle] = useState<DesktopHeaderStyle | null>(
-    () => readStoredHeaderStyle(window.localStorage),
-  )
-  const [hoveredProvider, setHoveredProvider] = useState<string | null>(null)
-  const [denyProvider, setDenyProvider] = useState<string | null>(null)
-  const [scrollEdges, setScrollEdges] = useState(NO_SCROLL_EDGES)
-  const surfaceRef = useRef(surface)
-  surfaceRef.current = surface
-  /** Set when hiding the popover resets the surface, so no control grabs focus then. */
-  const resetOnHide = useRef(false)
+  const [route, setRoute] = useState<DesktopWindowRoute>(launchRoute)
   const frame = useRef<HTMLDivElement>(null)
-  const sections = useRef<HTMLDivElement>(null)
-  const scrollAnchor = useRef<{ providerId: string; top: number } | null>(null)
-  const revealProvider = useRef<string | null>(null)
+  const content = useRef<HTMLDivElement>(null)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const denyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const lastPopoverHeight = useRef<number | null>(null)
-  const seeded = useRef(false)
   const configQueue = useRef<Promise<void>>(Promise.resolve())
   const configUpdates = useRef(new OptimisticConfigUpdates())
-  const wakeClock = useRef<() => void>(() => {})
-  const syncMeasured = useRef<() => void>(() => {})
+  const wakeClock = useRef<() => void>(noop)
+  const remeasure = useRef<() => void>(noop)
 
   // Coarse clock: reset/updated copy stays calm and reduced-motion friendly. It
-  // stops while the popover is closed, and catches up the moment it reopens.
+  // stops while the surface is hidden, and catches up the moment it shows again.
   useEffect(() => {
     let interval: ReturnType<typeof setInterval> | undefined
     const tick = () => setNow(Date.now())
@@ -168,21 +164,22 @@ export function App() {
     wakeClock.current = wake
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('focus', wake)
-    const unsubscribe = window.tokmon.subscribePopoverHidden(pause)
+    // Only the popover is hidden natively; the app window reports visibility itself.
+    const unsubscribe = isAppWindow ? noop : window.tokmon.subscribePopoverHidden(pause)
     wake()
     return () => {
       pause()
-      wakeClock.current = () => {}
+      wakeClock.current = noop
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('focus', wake)
       unsubscribe()
     }
-  }, [])
+  }, [isAppWindow])
 
   useEffect(() => {
     let live = true
     const updates = configUpdates.current
-    // Main only pushes while the popover is open, so a push also means "visible".
+    // Main only pushes while the surface is open, so a push also means "visible".
     const show = (next: DesktopState | null) => {
       if (!live || !next) return
       setState(next)
@@ -197,80 +194,83 @@ export function App() {
     return () => { live = false; unsubscribe() }
   }, [])
 
-  useEffect(() => window.tokmon.subscribePopoverHidden(() => {
-    releasePopoverFocus(document.activeElement)
-    if (surfaceRef.current !== 'usage') resetOnHide.current = true
-    setSurface('usage')
-    setHoveredProvider(null)
-    setScrollEdges(NO_SCROLL_EDGES)
+  // Tray and popover actions ("Open Tokmon", "Settings…") land the app window on a route.
+  useEffect(() => window.tokmon.subscribeNavigate?.(nextRoute => {
+    setRoute(nextRoute)
+    wakeClock.current()
   }), [])
 
-  const updateScrollEdges = useCallback(() => {
-    const element = sections.current
-    const next = element
-      ? { up: element.scrollTop > 1, down: element.scrollTop + element.clientHeight < element.scrollHeight - 1 }
-      : NO_SCROLL_EDGES
-    setScrollEdges(current => current.up === next.up && current.down === next.down ? current : next)
-  }, [])
+  // A hidden popover reopens on its first view, with no control holding focus.
+  useEffect(() => {
+    if (isAppWindow) return
+    return window.tokmon.subscribePopoverHidden(() => {
+      releasePopoverFocus(document.activeElement)
+      setRoute('overview')
+    })
+  }, [isAppWindow])
 
-  // One ResizeObserver sizes the native window and firms the list's scroll edges.
-  // It watches the content wrapper and the chrome around it, so text ticking over
-  // inside a row costs nothing unless a box actually changes size.
+  // The docked popover is as tall as its content, so one ResizeObserver sizes the
+  // native window. The app window and a detached deck fill their own frame and
+  // never ask for a height.
+  const measuresPopover = !isAppWindow && !state?.popoverDetached
   useLayoutEffect(() => {
-    const root = frame.current
-    if (!root) return
+    const shell = frame.current
+    const node = content.current
+    if (!measuresPopover || !shell || !node) return
+    const viewport = node.parentElement ?? shell
     let animationFrame = 0
-    const observed = new Set<Element>()
+    const observed = new Set<Element>([node])
     const measure = () => {
       animationFrame = 0
-      // The scroller's own scrollHeight is the content's natural height. Settings
-      // pages hide the footer, so chrome is only what is on screen with them.
-      const content = root.querySelector<HTMLElement>('.sections, .settings-view, .cold')
-      const chrome = root.querySelectorAll<HTMLElement>('.overview-header, .update-ready, .footer')
-      const bottomChrome = [...root.querySelectorAll<HTMLElement>('.update-ready, .footer')]
-        .reduce((total, element) => total + element.offsetHeight, 0)
-      root.style.setProperty('--chrome-bottom', `${bottomChrome}px`)
-      const height = content
-        ? measuredPopoverHeight(content.scrollHeight, [...chrome].map(element => element.offsetHeight))
-        : Math.ceil(root.scrollHeight)
-      if (height !== lastPopoverHeight.current) {
-        lastPopoverHeight.current = height
-        void window.tokmon.setPopoverHeight(height)
+      // Natural height: the content box, plus what its scroll regions hide, plus
+      // shell chrome outside the scroll viewport (the update banner). Regions can
+      // sit side by side, so the largest overflow counts, never the sum: growing
+      // by it cannot overshoot, and stacked regions settle on the next pass.
+      let hidden = 0
+      const current = new Set<Element>([node])
+      for (const region of scrollRegions(node)) {
+        hidden = Math.max(hidden, region.scrollHeight - region.clientHeight)
+        for (const child of region.children) current.add(child)
       }
-      updateScrollEdges()
-    }
-    const schedule = () => { if (animationFrame === 0) animationFrame = requestAnimationFrame(measure) }
-    const observer = new ResizeObserver(schedule)
-    const sync = () => {
-      const current = new Set(root.querySelectorAll(MEASURED))
-      let changed = false
       for (const element of observed) {
         if (current.has(element)) continue
         observer.unobserve(element)
         observed.delete(element)
-        changed = true
       }
       for (const element of current) {
         if (observed.has(element)) continue
         observer.observe(element)
         observed.add(element)
-        changed = true
       }
-      // Observing reports a new box by itself; a removed one needs the nudge.
-      if (changed) schedule()
+      const chrome = shell.offsetHeight - viewport.offsetHeight
+      const height = Math.ceil(node.getBoundingClientRect().height + hidden + chrome)
+      if (height !== lastPopoverHeight.current) {
+        lastPopoverHeight.current = height
+        void window.tokmon.setPopoverHeight(height)
+      }
     }
-    syncMeasured.current = sync
-    sync()
+    const schedule = () => { if (animationFrame === 0) animationFrame = requestAnimationFrame(measure) }
+    const observer = new ResizeObserver(schedule)
+    observer.observe(node)
+    // A theme can add rows inside its own scroll region without resizing anything
+    // observed; that only follows input, so input asks for one more measure.
+    shell.addEventListener('click', schedule)
+    shell.addEventListener('keyup', schedule)
+    remeasure.current = schedule
+    schedule()
     return () => {
       cancelAnimationFrame(animationFrame)
       observer.disconnect()
-      syncMeasured.current = () => {}
+      shell.removeEventListener('click', schedule)
+      shell.removeEventListener('keyup', schedule)
+      remeasure.current = noop
+      lastPopoverHeight.current = null
     }
-  }, [updateScrollEdges])
+  }, [measuresPopover])
 
-  // Surfaces and banners mount and unmount with React state, so re-reading the
-  // measured set after each commit replaces a subtree MutationObserver.
-  useLayoutEffect(() => { syncMeasured.current() })
+  // Themes and the update banner mount and unmount with React state, so asking
+  // again after each commit replaces a subtree MutationObserver.
+  useLayoutEffect(() => { remeasure.current() })
 
   const snapshot = state?.snapshot ?? null
   const config = state?.config ?? null
@@ -287,7 +287,6 @@ export function App() {
     applyDesktopTheme(document.documentElement, config.appearance, state?.systemMode ?? 'dark')
   }, [config?.appearance, state?.systemMode])
 
-  const groups = useMemo(() => (effectiveSnapshot ? groupByProvider(effectiveSnapshot) : []), [effectiveSnapshot])
   const pins = useMemo(
     () => (config && effectiveSnapshot ? resolveProviderPins(config, effectiveSnapshot) : []),
     [config, effectiveSnapshot],
@@ -298,38 +297,12 @@ export function App() {
     return explicit.length > 0 ? [...new Set(explicit)].slice(0, MAX_PINS) : pins
   }, [config, pins])
 
-  const activeTimeoutMin = config?.tray.activeTimeoutMin ?? 10
-  const onUsage = surface === 'usage'
-  const overview = useMemo(
-    () => onUsage && effectiveSnapshot
-      ? providerOverviewMetrics(groups, effectiveSnapshot, { tray: { activeTimeoutMin } }, now)
-      : null,
-    [onUsage, groups, effectiveSnapshot, activeTimeoutMin, now],
-  )
-  const focusProviders = useMemo(() => overview ? overviewFocusProviders(overview.providers, pins) : [], [overview, pins])
-  const headroomByProvider = useMemo(
-    () => new Map((effectiveSnapshot?.providers ?? []).map(provider => [provider.id as string, provider.headroom])),
-    [effectiveSnapshot],
-  )
-  const headerStyle: DesktopHeaderStyle = localHeaderStyle ?? resolveHeaderStyle(config?.desktop?.headerStyle) ?? 'minimal'
-
-  // Seed local storage once from the daemon config, like expandedProviders, so an
-  // upgrade keeps the layout the user already picked.
-  useEffect(() => {
-    if (localHeaderStyle !== null || !config) return
-    const seed = resolveHeaderStyle(config.desktop?.headerStyle) ?? 'minimal'
-    writeStoredHeaderStyle(window.localStorage, seed)
-    setLocalHeaderStyle(seed)
-  }, [localHeaderStyle, config])
-  // Row hover only feeds the radial header; other layouts skip the re-render.
-  const tracksHover = useRef(false)
-  tracksHover.current = headerStyle === 'radial'
-
   const flashToast = useCallback((message: string) => {
     setToast(message)
     clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(null), 2200)
   }, [])
+  useEffect(() => () => clearTimeout(toastTimer.current), [])
 
   const updateConfig = useCallback((mutate: (config: Config) => Config) => {
     const updates = configUpdates.current
@@ -367,112 +340,6 @@ export function App() {
 
   const patchConfig = useCallback((mutate: (config: Config) => Config) => { void updateConfig(mutate) }, [updateConfig])
 
-  // Accordion disclosure is local UI state. The daemon field is read only as a
-  // one-time compatibility seed for users upgrading from older desktop builds.
-  useEffect(() => {
-    if (seeded.current || !config || !snapshot || groups.length === 0) return
-    seeded.current = true
-    const providerIds = new Set(groups.map(group => group.providerId))
-    const initial = initialExpandedProviders(
-      window.localStorage,
-      providerIds,
-      config.desktop?.expandedProviders ?? [],
-      groups.length === 1 ? groups[0]!.providerId : null,
-    )
-    setExpanded(new Set(initial))
-    try { writeExpandedProviders(window.localStorage, initial, providerIds) } catch {}
-  }, [config, snapshot, groups])
-
-  const persistExpansion = useCallback((next: Set<string>) => {
-    const known = new Set(groups.map(group => group.providerId))
-    const ids = [...next].filter(id => known.has(id))
-    try { writeExpandedProviders(window.localStorage, ids, known) } catch {}
-  }, [groups])
-
-  useEffect(() => () => {
-    clearTimeout(toastTimer.current)
-    clearTimeout(denyTimer.current)
-  }, [])
-
-  const toggleExpanded = useCallback((providerId: string) => {
-    setExpanded(prev => {
-      const next = new Set(prev)
-      if (next.has(providerId)) next.delete(providerId)
-      else next.add(providerId)
-      persistExpansion(next)
-      return next
-    })
-  }, [persistExpansion])
-
-  const onToggleProvider = useCallback((providerId: string) => {
-    const header = document.getElementById(`provider-header-${providerId}`)
-    if (header) scrollAnchor.current = { providerId, top: header.getBoundingClientRect().top }
-    toggleExpanded(providerId)
-  }, [toggleExpanded])
-
-  // From a header ring tile: the row may be off screen, so bring it into view
-  // instead of holding the clicked position still.
-  const onToggleFromHeader = useCallback((providerId: string) => {
-    revealProvider.current = providerId
-    toggleExpanded(providerId)
-  }, [toggleExpanded])
-
-  // From a radial arc: "show details" only ever opens, so a second click on an
-  // already-open row reveals it again instead of collapsing it.
-  const onOpenProvider = useCallback((providerId: string) => {
-    revealProvider.current = providerId
-    setExpanded(prev => {
-      if (prev.has(providerId)) return new Set(prev)
-      const next = new Set(prev).add(providerId)
-      persistExpansion(next)
-      return next
-    })
-  }, [persistExpansion])
-
-  const onHoverProvider = useCallback((providerId: string | null) => {
-    if (tracksHover.current) setHoveredProvider(providerId)
-  }, [])
-
-  useLayoutEffect(() => {
-    const anchor = scrollAnchor.current
-    const element = sections.current
-    if (anchor && element) {
-      const header = document.getElementById(`provider-header-${anchor.providerId}`)
-      if (header) element.scrollTop += header.getBoundingClientRect().top - anchor.top
-    }
-    scrollAnchor.current = null
-    if (revealProvider.current) {
-      document.getElementById(`provider-header-${revealProvider.current}`)
-        ?.closest('.provider')?.scrollIntoView({ block: 'nearest' })
-      revealProvider.current = null
-    }
-    updateScrollEdges()
-  }, [expanded, updateScrollEdges])
-
-  const onPinProvider = useCallback((providerId: string, replaceLast = false) => {
-    const result = pinProviderPreservingStoredPins(storedPins, pins, providerId, replaceLast)
-    if (result.replaced) {
-      void updateConfig(next => ({
-        ...next,
-        tray: { ...next.tray, pinnedProviders: result.pins, pins: [], pinnedAccount: null },
-      }))
-      const name = groups.find(group => group.providerId === providerId)?.name ?? providerId
-      flashToast(`${name} replaced menu bar position ${MAX_PINS}.`)
-      return
-    }
-    if (result.rejected) {
-      flashToast(`Up to ${MAX_PINS} providers. Option-click to replace position ${MAX_PINS}.`)
-      setDenyProvider(providerId)
-      clearTimeout(denyTimer.current)
-      denyTimer.current = setTimeout(() => setDenyProvider(null), 360)
-      return
-    }
-    void updateConfig(next => ({
-      ...next,
-      tray: { ...next.tray, pinnedProviders: result.pins, pins: [], pinnedAccount: null },
-    }))
-  }, [storedPins, pins, groups, flashToast, updateConfig])
-
   const removeDetectedAccount = useCallback((account: WebAccount) => {
     void updateConfig(next => ({
       ...next,
@@ -482,18 +349,8 @@ export function App() {
         homeDir: accountHome(account),
       }, true),
     }))
-    flashToast(`${accountIdentity(account, config?.privacyMode ?? true)} removed from Tokmon. Restore it in Providers & Accounts.`)
+    flashToast(`${accountIdentity(account, config?.privacyMode ?? true)} removed from Tokmon. Restore it from the accounts list.`)
   }, [config?.privacyMode, flashToast, updateConfig])
-
-  const onArrow = useCallback((providerId: string, direction: 'up' | 'down') => {
-    const root = frame.current
-    if (!root) return
-    const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.provider-disclosure'))
-    const index = buttons.findIndex(button => button.id === `provider-header-${providerId}`)
-    if (index === -1) return
-    const target = buttons[direction === 'down' ? index + 1 : index - 1]
-    target?.focus()
-  }, [])
 
   const refresh = useCallback(async () => {
     setRefreshing(true)
@@ -503,43 +360,46 @@ export function App() {
   }, [])
   const onRefresh = useCallback(() => { void refresh() }, [refresh])
 
-  const onHeaderStyleChange = useCallback((style: DesktopHeaderStyle) => {
-    setLocalHeaderStyle(style)
-    writeStoredHeaderStyle(window.localStorage, style)
-  }, [])
+  const setLayoutTheme = useCallback((theme: DesktopLayoutTheme) => {
+    void window.tokmon.setLayoutTheme(theme).catch(() => flashToast('Couldn’t switch the desktop style. Try again.'))
+  }, [flashToast])
+  const openAppWindow = useCallback((nextRoute?: DesktopWindowRoute) => {
+    // Already in the window: main only needs to focus it, the route changes here.
+    if (isAppWindow && nextRoute) setRoute(nextRoute)
+    void window.tokmon.openAppWindow(nextRoute).catch(() => flashToast('Couldn’t open the Tokmon window. Try again.'))
+  }, [isAppWindow, flashToast])
+  const setDetached = useCallback((detached: boolean, alwaysOnTop?: boolean) => {
+    void window.tokmon.setDetached(detached, alwaysOnTop).catch(() => flashToast('Couldn’t move the Tokmon window. Try again.'))
+  }, [flashToast])
+  const openDashboard = useCallback((path?: DashboardPath) => { void window.tokmon.openDashboard(path) }, [])
+  const checkForUpdates = useCallback(() => {
+    void window.tokmon.checkForUpdates().catch(() => flashToast('Couldn’t check for updates. Try again.'))
+  }, [flashToast])
+  const installUpdate = useCallback(() => { void window.tokmon.installUpdate() }, [])
+  const recheckUpdate = useCallback(() => { void window.tokmon.checkForUpdates() }, [])
+  const openDownloadPage = useCallback(() => { void window.tokmon.openDownloadPage() }, [])
+  const quit = useCallback(() => { void window.tokmon.quit() }, [])
 
-  // The listener reads these through refs so it binds once, not on every config patch.
-  const configRef = useRef(config)
-  configRef.current = config
+  const layoutTheme: DesktopLayoutTheme = state?.layoutTheme ?? 'deck'
+  const detached = !isAppWindow && (state?.popoverDetached ?? false)
+  // Settings live inside the Command Deck and the app window; the Mac and Top Bar
+  // glance popovers have no settings of their own and hand off to the window.
+  const ownsSettings = isAppWindow || layoutTheme === 'deck'
 
-  // Keyboard focus follows the surface: into the page's back button when Settings
-  // opens, and back to the gear when returning to Usage. The first mount is skipped
-  // so opening the popover never steals focus.
-  const previousSurface = useRef<Surface | null>(null)
-  useLayoutEffect(() => {
-    const previous = previousSurface.current
-    previousSurface.current = surface
-    const hidden = resetOnHide.current
-    resetOnHide.current = false
-    if (previous === null || previous === surface || hidden) return
-    const root = frame.current
-    if (!root) return
-    const target = surface === 'usage'
-      ? root.querySelector<HTMLElement>('.footer-settings')
-      : root.querySelector<HTMLElement>('.settings-back')
-    target?.focus({ preventScroll: true })
-  }, [surface])
+  // The key listener reads these through a ref so it binds once, not on every patch.
+  const live = useRef({ config, route, ownsSettings, detached })
+  live.current = { config, route, ownsSettings, detached }
 
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       const editable = target?.matches('input, textarea, select, [contenteditable="true"]') === true
-      const surface = surfaceRef.current
-      const config = configRef.current
+      const { config, route, ownsSettings, detached } = live.current
       if (event.key === 'Escape') {
-        if (surface === 'theme' || surface === 'menubar' || surface === 'providers' || surface === 'desktop') setSurface('settings')
-        else if (surface === 'settings') setSurface('usage')
-        else window.close()
+        // A control that handled Escape itself (a menu, a field) keeps it.
+        if (event.defaultPrevented || isAppWindow) return
+        if (ownsSettings && route !== 'overview') setRoute('overview')
+        else if (!detached) window.close()
         return
       }
       if (config && matchesPrivacyShortcut({
@@ -553,8 +413,11 @@ export function App() {
         return
       }
       if ((event.metaKey || event.ctrlKey) && event.key === ',') {
-        // The same shortcut leaves Settings again, from the hub or any page in it.
-        event.preventDefault(); setSurface(current => current === 'usage' ? 'settings' : 'usage'); return
+        event.preventDefault()
+        // The same shortcut leaves Settings again wherever Settings is a view here.
+        if (ownsSettings) setRoute(current => current === 'settings' ? 'overview' : 'settings')
+        else openAppWindow('settings')
+        return
       }
       if ((event.metaKey || event.ctrlKey) && (event.key === 'r' || event.key === 'R')) {
         event.preventDefault()
@@ -563,122 +426,60 @@ export function App() {
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  }, [refresh, updateConfig, flashToast])
+  }, [isAppWindow, refresh, updateConfig, flashToast, openAppWindow])
 
-  const openDashboard = useCallback((path?: DashboardPath) => { void window.tokmon.openDashboard(path) }, [])
-  const openDashboardHome = useCallback(() => openDashboard(), [openDashboard])
-  const openSettingsDashboard = useCallback(() => openDashboard('/settings'), [openDashboard])
-  const openAccountsDashboard = useCallback(() => openDashboard('/settings/accounts'), [openDashboard])
-
-  const checkForUpdates = useCallback(() => {
-    void window.tokmon.checkForUpdates().catch(() => flashToast('Couldn’t check for updates. Try again.'))
-  }, [flashToast])
-  const installUpdate = useCallback(() => { void window.tokmon.installUpdate() }, [])
-  const recheckUpdate = useCallback(() => { void window.tokmon.checkForUpdates() }, [])
-  const openDownloadPage = useCallback(() => { void window.tokmon.openDownloadPage() }, [])
-  const quit = useCallback(() => { void window.tokmon.quit() }, [])
-
-  const showUsage = useCallback(() => setSurface('usage'), [])
-  const showSettings = useCallback(() => setSurface('settings'), [])
-  const showTheme = useCallback(() => setSurface('theme'), [])
-  const showMenuBar = useCallback(() => setSurface('menubar'), [])
-  const showProviders = useCallback(() => setSurface('providers'), [])
-  const showDesktop = useCallback(() => setSurface('desktop'), [])
-
-  const ready = effectiveSnapshot && config
-  const hasAccounts = (effectiveSnapshot?.accounts.length ?? 0) > 0
-  const displayWidthPt = state?.displayWidthPt ?? window.screen?.availWidth ?? 1440
   const updateState = state?.update ?? UPDATE_DISABLED
-  const systemMode = state?.systemMode ?? 'dark'
-  const showOverview = Boolean(ready && onUsage && hasAccounts && overview)
-  const cardScope: OverviewScope = headerStyle === 'scoped' ? scope : 'overview'
-  const highlighted = headerStyle === 'radial' ? hoveredProvider : null
+
+  let surface: React.ReactNode
+  if (!state || !snapshot || !effectiveSnapshot || !config) {
+    surface = <ColdState state={state} />
+  } else {
+    const props: DesktopSurfaceProps = {
+      state,
+      snapshot: effectiveSnapshot,
+      // Deliberately also the pre-filter truth: account management must see a
+      // removed account as Removed instead of losing the row that restores it.
+      rawSnapshot: snapshot,
+      config,
+      pins,
+      storedPins,
+      refreshing,
+      now,
+      route,
+      onRouteChange: setRoute,
+      onPatchConfig: patchConfig,
+      onRefresh,
+      onSetLayoutTheme: setLayoutTheme,
+      onOpenAppWindow: openAppWindow,
+      onSetDetached: setDetached,
+      onOpenWebDashboard: openDashboard,
+      onCheckForUpdates: checkForUpdates,
+      onInstallUpdate: installUpdate,
+      onOpenDownloadPage: openDownloadPage,
+      onQuit: quit,
+      onToast: flashToast,
+      onRemoveAccount: removeDetectedAccount,
+    }
+    const Theme = isAppWindow
+      ? (layoutTheme === 'topbar' ? TopBarAppWindow : MacAppWindow)
+      : layoutTheme === 'mac' ? MacGlancePopover
+        : layoutTheme === 'topbar' ? TopBarGlancePopover
+          : CommandDeckView
+    // The cold state is already on screen while connecting, so it also covers the
+    // moment the theme's chunk takes to load.
+    surface = <Suspense fallback={<ColdState state={state} />}><Theme {...props} /></Suspense>
+  }
 
   return (
-    <main
-      ref={frame} className={`popover connection-${state?.connection ?? 'connecting'}`}
-      data-can-scroll-up={scrollEdges.up} data-can-scroll-down={scrollEdges.down}
-      role="dialog" aria-label="Tokmon usage"
+    <div
+      ref={frame} className="desktop-shell"
+      data-surface={isAppWindow ? 'window' : 'popover'} data-layout={layoutTheme}
+      data-detached={detached || undefined} data-connection={state?.connection ?? 'connecting'}
+      role={isAppWindow ? undefined : 'dialog'} aria-label={isAppWindow ? undefined : 'Tokmon usage'}
     >
-      {showOverview && (
-        <OverviewHeader
-          headerStyle={headerStyle} overview={overview!} focus={focusProviders} scope={scope}
-          generatedAt={effectiveSnapshot!.generatedAt} refreshing={refreshing} now={now}
-          hoveredProviderId={highlighted} expandedIds={expanded}
-          onScopeChange={setScope} onHeaderStyleChange={onHeaderStyleChange} onRefresh={onRefresh}
-          onOpenProvider={onOpenProvider} onToggleProvider={onToggleFromHeader} onHoverProvider={onHoverProvider}
-        />
-      )}
-      {!ready
-        ? <ColdState state={state} />
-        : surface === 'settings'
-          ? <SettingsHub
-              config={config} onBack={showUsage}
-              onTheme={showTheme} onMenuBar={showMenuBar}
-              onProviders={showProviders} onDesktop={showDesktop}
-              onQuit={quit} onDashboard={openSettingsDashboard}
-            />
-        : surface === 'theme'
-          ? <ThemeSettings config={config} systemMode={systemMode} onPatch={patchConfig} onBack={showSettings} onDashboard={openSettingsDashboard} />
-        : surface === 'menubar'
-          ? <MenuBarSettings
-              config={config} snapshot={effectiveSnapshot} pins={pins} platform={state?.platform ?? ''}
-              displayWidthPt={displayWidthPt}
-              onPatch={patchConfig} onBack={showSettings}
-              onToast={flashToast}
-            />
-        : surface === 'desktop'
-          ? <DesktopSettings
-              config={config}
-              headerStyle={headerStyle}
-              onHeaderStyleChange={onHeaderStyleChange}
-              update={updateState}
-              loginItem={state?.loginItem ?? LOGIN_ITEM_UNKNOWN}
-              appVersion={state?.appVersion ?? ''}
-              daemon={state?.daemon ?? null}
-              onPatch={patchConfig}
-              onBack={showSettings}
-              onCheckUpdates={checkForUpdates}
-            />
-        : surface === 'providers'
-          // Deliberately the raw snapshot, not effectiveSnapshot: this panel must
-          // see pre-filter truth so a removed account renders as Removed instead
-          // of vanishing from the list that manages it. Non-null is safe under !ready.
-          ? <ProvidersSettings config={config} snapshot={snapshot!} onPatch={patchConfig} onBack={showSettings} onDashboard={openAccountsDashboard} />
-        : !hasAccounts || !overview
-          ? <EmptyState onDashboard={openAccountsDashboard} />
-          : (
-            <div
-              ref={sections} className="sections" onScroll={updateScrollEdges}
-              data-can-scroll-up={scrollEdges.up} data-can-scroll-down={scrollEdges.down}
-            >
-              <div className="sections-content">
-                {groups.map((group, index) => {
-                  const pinIndex = pins.indexOf(group.providerId)
-                  return (
-                    <ProviderCard
-                      key={group.providerId} group={group} metric={overview.providers[index]!}
-                      headroom={headroomByProvider.get(group.providerId)}
-                      billingIntervalMs={effectiveSnapshot.billingIntervalMs} intervalMs={effectiveSnapshot.intervalMs}
-                      activeTimeoutMin={activeTimeoutMin} graphRangeDays={config.desktop.graphRangeDays}
-                      privacy={config.privacyMode} scope={cardScope}
-                      pinned={pinIndex >= 0} pinPosition={pinIndex >= 0 ? pinIndex + 1 : null}
-                      pinCount={pins.length}
-                      hiddenPinCount={Math.max(0, storedPins.length - pins.length)}
-                      expanded={expanded.has(group.providerId)}
-                      deny={denyProvider === group.providerId} refreshing={refreshing}
-                      highlighted={highlighted === group.providerId} now={now}
-                      onToggle={onToggleProvider} onPin={onPinProvider} onArrow={onArrow}
-                      onHover={onHoverProvider} onRemoveAccount={removeDetectedAccount}
-                    />
-                  )
-                })}
-                {pins.length === 0 && (
-                  <p className="pin-hint">Pin up to {MAX_PINS} providers to the menu bar.</p>
-                )}
-              </div>
-            </div>
-          )}
+      <div className="desktop-shell-scroll">
+        <div ref={content} className="desktop-shell-content">{surface}</div>
+      </div>
       <UpdateReady
         update={updateState}
         currentVersion={state?.appVersion ?? ''}
@@ -686,14 +487,7 @@ export function App() {
         onCheck={recheckUpdate}
         onDownload={openDownloadPage}
       />
-      {onUsage && (
-        <Footer
-          generatedAt={snapshot?.generatedAt ?? null} refreshing={refreshing} now={now}
-          showFreshness={!showOverview} daemon={state?.daemon ?? null}
-          onRefresh={onRefresh} onSettings={showSettings} onDashboard={openDashboardHome}
-        />
-      )}
       {toast && <Toast message={toast} />}
-    </main>
+    </div>
   )
 }

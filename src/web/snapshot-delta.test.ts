@@ -275,7 +275,7 @@ test('scrubUndefinedCached is copy-on-write, caches per object, and preserves Na
   assert.equal(scrubUndefinedCached(dirty), scrubbedDirty)
 })
 
-test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts on table refresh', () => {
+test('projectSnapshotForDesktop bounds tables to 30d/6m, strips heavy fields, and emits zero upserts when stripped fields change', () => {
   const richMetrics = [
     { label: 'Session', used: 20, limit: 100, format: { kind: 'percent' as const } },
     { label: 'Weekly', used: 40, limit: 100, format: { kind: 'percent' as const } },
@@ -297,7 +297,20 @@ test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts
     },
   ]
   const series = Array.from({ length: 45 }, (_, i) => i + 1)
-  const makeAccount = (dailyCost: number, includeQuotas: boolean): WebAccount => account(
+  const makeRow = (label: string, cost: number) => ({
+    label,
+    models: ['opus'],
+    input: 5,
+    output: 5,
+    cacheCreate: 1,
+    cacheRead: 2,
+    cacheSavings: 0.5,
+    total: 13,
+    cost,
+    count: 2,
+    breakdown: [{ name: 'opus', input: 5, output: 5, cacheCreate: 1, cacheRead: 2, cacheSavings: 0.5, cost, count: 2 }],
+  })
+  const makeAccount = (oldCost: number, recentCost: number, includeQuotas: boolean): WebAccount => account(
     includeQuotas ? 'with-quotas' : 'legacy',
     {
       ...(includeQuotas ? { quotas } : {}),
@@ -306,20 +319,13 @@ test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts
         series,
       },
       table: {
-        daily: [
-          {
-            label: '2026-08-08', models: ['opus'], input: 5, output: 5, cacheCreate: 1,
-            cacheRead: 2, cacheSavings: 0.5, total: 13, cost: dailyCost, count: 2,
-            breakdown: [{ name: 'opus', input: 5, output: 5, cacheCreate: 1, cacheRead: 2, cacheSavings: 0.5, cost: dailyCost, count: 2 }],
-          },
-          {
-            label: '2026-08-07', models: ['sonnet'], input: 4, output: 4, cacheCreate: 0,
-            cacheRead: 1, cacheSavings: 0.1, total: 9, cost: 0.5, count: 1,
-            breakdown: [{ name: 'sonnet', input: 4, output: 4, cacheCreate: 0, cacheRead: 1, cacheSavings: 0.1, cost: 0.5, count: 1 }],
-          },
-        ],
-        weekly: [],
-        monthly: [],
+        daily: Array.from({ length: 36 }, (_, i) =>
+          makeRow(`2026-07-${String(i + 1).padStart(2, '0')}`, i < 6 ? oldCost : recentCost + i),
+        ),
+        weekly: [makeRow('2026-W30', oldCost), makeRow('2026-W31', oldCost + 1)],
+        monthly: Array.from({ length: 9 }, (_, i) =>
+          makeRow(`2026-${String(i + 1).padStart(2, '0')}`, i < 3 ? oldCost : i + 1),
+        ),
       },
       billing: {
         plan: 'max',
@@ -332,19 +338,26 @@ test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts
   )
 
   const snap1: WebSnapshot = {
-    ...snapshot([makeAccount(1, true), makeAccount(1, false)], 1_000),
+    ...snapshot([makeAccount(1, 10, true), makeAccount(1, 10, false)], 1_000),
     peak: { state: 'peak', label: 'Peak', minutesUntilChange: 30 },
   }
   const proj1 = projectSnapshotForDesktop(snap1)
   assert.equal(projectSnapshotForDesktop(snap1), proj1)
+  assert.equal(projectSnapshotForDesktop(proj1), proj1)
   assert.equal(proj1.peak, null)
 
   const [withQuotas, legacy] = proj1.accounts
   assert.ok(withQuotas && legacy)
   assert.equal(hasAccountTableHistory(withQuotas), true)
-  assert.equal(withQuotas.table!.daily.length, 1)
-  assert.equal(withQuotas.table!.daily[0]!.breakdown.length, 0)
+  assert.equal(withQuotas.table!.daily.length, 30)
+  assert.equal(withQuotas.table!.daily[0]!.label, '2026-07-07')
+  assert.equal(withQuotas.table!.daily[29]!.label, '2026-07-36')
+  assert.equal(withQuotas.table!.daily[0]!.breakdown.length, 1)
+  assert.equal(withQuotas.table!.daily[0]!.breakdown[0]!.name, 'opus')
   assert.equal(withQuotas.table!.weekly.length, 0)
+  assert.equal(withQuotas.table!.monthly.length, 6)
+  assert.equal(withQuotas.table!.monthly[0]!.label, '2026-04')
+  assert.equal(withQuotas.table!.monthly[5]!.label, '2026-09')
   assert.equal(withQuotas.dashboard!.series.length, 30)
   assert.deepEqual(withQuotas.dashboard!.series, series.slice(-30))
   assert.equal('activity' in withQuotas.billing!, false)
@@ -355,8 +368,8 @@ test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts
   assert.equal('activity' in legacy.billing!, false)
   assert.equal('modelSpend' in legacy.billing!, false)
 
-  // A 5-minute table refresh with updated row values produces an identical sentinel
-  // reference and ZERO delta upserts.
+  // Updating only stripped rows (daily older than 30d, weekly, monthly older than 6m, peak)
+  // produces an identical projected table content and ZERO delta upserts.
   const encoder = createSnapshotDeltaEncoder()
   const decoder = createSnapshotDeltaDecoder()
   const initFrame = encoder.next(proj1)
@@ -364,13 +377,77 @@ test('projectSnapshotForDesktop strips heavy fields and emits zero delta upserts
   assert.deepEqual(decoder.apply(overWire(initFrame) as never), proj1)
 
   const snap2: WebSnapshot = {
-    ...snapshot([makeAccount(999, true), makeAccount(888, false)], 2_000),
+    ...snapshot([makeAccount(999, 10, true), makeAccount(888, 10, false)], 2_000),
     peak: { state: 'off-peak', label: 'Off-peak', minutesUntilChange: 120 },
   }
   const proj2 = projectSnapshotForDesktop(snap2)
-  assert.equal(proj2.accounts[0]!.table, proj1.accounts[0]!.table)
   const deltaFrame = encoder.next(proj2)
   assert.equal(deltaFrame._tag, 'delta')
   assert.equal((deltaFrame as Extract<typeof deltaFrame, { _tag: 'delta' }>).upserts.length, 0)
   assert.deepEqual(decoder.apply(overWire(deltaFrame) as never), proj2)
+
+  // Updating a row within the last 30 days DOES ship a table upsert with breakdown intact.
+  const snap3: WebSnapshot = {
+    ...snapshot([makeAccount(999, 55, true), makeAccount(888, 10, false)], 3_000),
+    peak: null,
+  }
+  const proj3 = projectSnapshotForDesktop(snap3)
+  const deltaFrame3 = encoder.next(proj3)
+  assert.equal(deltaFrame3._tag, 'delta')
+  const upserts3 = (deltaFrame3 as Extract<typeof deltaFrame3, { _tag: 'delta' }>).upserts
+  assert.equal(upserts3.length, 1)
+  assert.ok('table' in upserts3[0]!)
+  const decoded3 = decoder.apply(overWire(deltaFrame3) as never)
+  assert.deepEqual(decoded3, proj3)
+  assert.equal(decoded3.accounts[0]!.table!.daily[0]!.cost, 55 + 6)
+  assert.equal(decoded3.accounts[0]!.table!.daily[0]!.breakdown[0]!.cost, 55 + 6)
+})
+
+test('projectSnapshotForDesktop drops sparse rows older than 30d/6m in snapshot.tz and invalidates table cache on rollover', () => {
+  const makeRow = (label: string, cost: number) => ({
+    label,
+    models: ['opus'],
+    input: 5,
+    output: 5,
+    cacheCreate: 0,
+    cacheRead: 0,
+    cacheSavings: 0,
+    total: 10,
+    cost,
+    count: 1,
+    breakdown: [{ name: 'opus', input: 5, output: 5, cacheCreate: 0, cacheRead: 0, cacheSavings: 0, cost, count: 1 }],
+  })
+  const sharedTable = {
+    daily: [
+      makeRow('2026-06-01', 10),
+      makeRow('2026-07-02', 20),
+      makeRow('2026-07-31', 30),
+    ],
+    weekly: [],
+    monthly: [
+      makeRow('2026-01', 100),
+      makeRow('2026-02', 200),
+      makeRow('2026-07', 300),
+    ],
+  }
+  const baseAccount = account('sparse', { table: sharedTable })
+
+  // On 2026-07-31 UTC: 30-day cutoff is 2026-07-02, 6-month cutoff is 2026-02.
+  const julySnap = {
+    ...snapshot([baseAccount], Date.UTC(2026, 6, 31, 12, 0, 0)),
+    tz: 'UTC',
+  }
+  const julyProjected = projectSnapshotForDesktop(julySnap)
+  assert.deepEqual(julyProjected.accounts[0]!.table!.daily.map(r => r.label), ['2026-07-02', '2026-07-31'])
+  assert.deepEqual(julyProjected.accounts[0]!.table!.monthly.map(r => r.label), ['2026-02', '2026-07'])
+
+  // Next day (2026-08-01 UTC) reusing the exact same TableData object reference:
+  // 30-day cutoff moves to 2026-07-03 and 6-month cutoff moves to 2026-03.
+  const augSnap = {
+    ...snapshot([baseAccount], Date.UTC(2026, 7, 1, 12, 0, 0)),
+    tz: 'UTC',
+  }
+  const augProjected = projectSnapshotForDesktop(augSnap)
+  assert.deepEqual(augProjected.accounts[0]!.table!.daily.map(r => r.label), ['2026-07-31'])
+  assert.deepEqual(augProjected.accounts[0]!.table!.monthly.map(r => r.label), ['2026-07'])
 })

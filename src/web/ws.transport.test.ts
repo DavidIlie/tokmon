@@ -396,8 +396,40 @@ test('?encoding=msgpack supports full getConfig, setConfig, and snapshot init/de
   }
 })
 
-test('surface: desktop projects snapshots upstream and emits zero delta upserts on table refresh', async (t) => {
-  const { engine, emitSnapshot } = makeControllableEngine(makeSnapshot(1, 1_000))
+test('surface: desktop projects snapshots upstream with bounded 30d/6m tables and emits zero upserts on stripped-field changes', async (t) => {
+  const makeRow = (label: string, cost: number) => ({
+    label,
+    models: ['opus'],
+    input: 5,
+    output: 5,
+    cacheCreate: 1,
+    cacheRead: 2,
+    cacheSavings: 0.5,
+    total: 13,
+    cost,
+    count: 2,
+    breakdown: [{ name: 'opus', input: 5, output: 5, cacheCreate: 1, cacheRead: 2, cacheSavings: 0.5, cost, count: 2 }],
+  })
+  const makeRichSnapshot = (oldCost: number, generatedAt: number): WebSnapshot => {
+    const base = makeSnapshot(1, generatedAt)
+    return {
+      ...base,
+      accounts: [{
+        ...base.accounts[0]!,
+        table: {
+          daily: Array.from({ length: 35 }, (_, i) =>
+            makeRow(`2026-07-${String(i + 1).padStart(2, '0')}`, i < 5 ? oldCost : i + 1),
+          ),
+          weekly: [makeRow('2026-W30', oldCost), makeRow('2026-W31', oldCost + 1)],
+          monthly: Array.from({ length: 8 }, (_, i) =>
+            makeRow(`2026-${String(i + 1).padStart(2, '0')}`, i < 2 ? oldCost : i + 1),
+          ),
+        },
+      }],
+    }
+  }
+
+  const { engine, emitSnapshot } = makeControllableEngine(makeRichSnapshot(1, 1_000))
   const listening = await listenOrSkip(t, () => startTestServer(engine))
   if (!listening) return
   const server = listening.value
@@ -417,7 +449,7 @@ test('surface: desktop projects snapshots upstream and emits zero delta upserts 
     requestTimeoutMs: 2_000,
   })
 
-  // Also observe raw SnapshotEventWire frames directly via Effect RpcClient to assert 0 upserts on table refresh.
+  // Also observe raw SnapshotEventWire frames directly via Effect RpcClient to assert 0 upserts when only stripped rows change.
   const rawEvents: SnapshotEventWire[] = []
   const rawStreamPromise = Effect.runPromise(
     Effect.scoped(
@@ -455,9 +487,15 @@ test('surface: desktop projects snapshots upstream and emits zero delta upserts 
     const full0 = fullSnaps[0]!
     assert.equal(desk0.peak, null)
     assert.notEqual(full0.peak, null)
-    assert.equal(desk0.accounts[0]!.table!.daily.length, 1)
-    assert.equal(desk0.accounts[0]!.table!.daily[0]!.breakdown.length, 0)
-    assert.equal(full0.accounts[0]!.table!.daily.length, 2)
+    assert.equal(desk0.accounts[0]!.table!.daily.length, 30)
+    assert.equal(desk0.accounts[0]!.table!.daily[0]!.label, '2026-07-06')
+    assert.equal(desk0.accounts[0]!.table!.daily[0]!.breakdown.length, 1)
+    assert.equal(desk0.accounts[0]!.table!.weekly.length, 0)
+    assert.equal(desk0.accounts[0]!.table!.monthly.length, 6)
+    assert.equal(desk0.accounts[0]!.table!.monthly[0]!.label, '2026-03')
+    assert.equal(full0.accounts[0]!.table!.daily.length, 35)
+    assert.equal(full0.accounts[0]!.table!.weekly.length, 2)
+    assert.equal(full0.accounts[0]!.table!.monthly.length, 8)
     assert.equal(desk0.accounts[0]!.dashboard!.series.length, 30)
     assert.equal(full0.accounts[0]!.dashboard!.series.length, 40)
     assert.equal(desk0.accounts[0]!.billing!.metrics.length, 1)
@@ -465,8 +503,8 @@ test('surface: desktop projects snapshots upstream and emits zero delta upserts 
     assert.equal('modelSpend' in desk0.accounts[0]!.billing!, false)
     assert.equal(rawEvents[0]!._tag, 'init')
 
-    // Simulate a 5-minute table refresh where row numbers change while presence stays identical.
-    emitSnapshot(makeSnapshot(999, 2_000))
+    // Update only stripped fields (daily rows older than 30d, weekly rows, monthly rows older than 6m).
+    emitSnapshot(makeRichSnapshot(999, 2_000))
 
     await Promise.all([
       rawStreamPromise,
@@ -476,9 +514,10 @@ test('surface: desktop projects snapshots upstream and emits zero delta upserts 
       ),
     ])
 
-    // Full client sees the new table cost; desktop client keeps the stable sentinel with 0 upserts on the wire.
+    // Full client sees the new old-row cost; desktop client keeps the bounded 30d/6m table with 0 upserts on the wire.
     assert.equal(fullSnaps[1]!.accounts[0]!.table!.daily[0]!.cost, 999)
-    assert.equal(desktopSnaps[1]!.accounts[0]!.table!.daily.length, 1)
+    assert.equal(desktopSnaps[1]!.accounts[0]!.table!.daily.length, 30)
+    assert.equal(desktopSnaps[1]!.accounts[0]!.table!.daily[0]!.cost, 6)
 
     const deltaEvent = rawEvents[1]!
     assert.equal(deltaEvent._tag, 'delta')

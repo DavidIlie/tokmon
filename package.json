@@ -1,6 +1,6 @@
 {
   "name": "tokmon",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "description": "Terminal + web dashboard for Claude Code, Codex, Cursor, Grok, Kimi Code, opencode, pi, Copilot, Gemini & more \u2014 usage, limits, and costs",
   "type": "module",
   "bin": {

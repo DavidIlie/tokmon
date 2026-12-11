@@ -18,6 +18,9 @@ function makeState(config: Config, revision = config.revision): DesktopState {
     platform: 'darwin',
     displayWidthPt: 1440,
     systemMode: 'dark',
+    layoutTheme: 'deck',
+    popoverDetached: false,
+    popoverAlwaysOnTop: false,
     activeAccountIds: [],
     error: null,
   }

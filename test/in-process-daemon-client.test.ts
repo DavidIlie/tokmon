@@ -265,14 +265,16 @@ test('subscribeSnapshot delivers current snapshot once and projects when snapsho
   assert.equal(desktopReceived.length, 1)
   assert.equal(desktopReceived[0]!.peak, null)
   assert.equal(desktopReceived[0]!.accounts[0]!.dashboard!.series.length, 30)
-  assert.equal(desktopReceived[0]!.accounts[0]!.table!.daily[0]!.breakdown.length, 0)
+  assert.equal(desktopReceived[0]!.accounts[0]!.table!.daily.length, 1)
+  assert.equal(desktopReceived[0]!.accounts[0]!.table!.daily[0]!.breakdown.length, 1)
+  assert.equal(desktopReceived[0]!.accounts[0]!.table!.weekly.length, 0)
   assert.equal(desktopReceived[0]!.accounts[0]!.billing!.metrics.length, 1)
   assert.equal('activity' in desktopReceived[0]!.accounts[0]!.billing!, false)
 
   syncFake.emitSnapshot(makeSnapshot(2_000))
   assert.equal(desktopReceived.length, 2)
   assert.equal(desktopReceived[1]!.generatedAt, 2_000)
-  assert.equal(desktopReceived[1]!.accounts[0]!.table, desktopReceived[0]!.accounts[0]!.table)
+  assert.equal(desktopReceived[1]!.accounts[0]!.table!.weekly.length, 0)
 
   unsubDesktop()
   syncFake.emitSnapshot(makeSnapshot(3_000))
